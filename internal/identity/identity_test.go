@@ -66,21 +66,33 @@ func TestNewResolver(t *testing.T) {
 	assert.NotNil(t, r)
 }
 
-func TestRegistered_FalseWhenNoFile(t *testing.T) {
+func TestRegisteredFor_FalseWhenNoFile(t *testing.T) {
 	r := NewResolver(t.TempDir())
-	assert.False(t, r.Registered())
+	assert.False(t, r.registeredFor("vm-a"))
 }
 
 // A persisted agent_id must be readable again, so a restart doesn't re-register.
 func TestPersistAgentIDRoundTrips(t *testing.T) {
 	r := NewResolver(filepath.Join(t.TempDir(), "state"))
 
-	require.NoError(t, r.PersistAgentID("d6e5c1e3-d404-4caa-87f2-007a01e0813a"))
-	assert.True(t, r.Registered())
+	require.NoError(t, r.PersistAgentID("d6e5c1e3-d404-4caa-87f2-007a01e0813a", "vm-a"))
+	assert.True(t, r.registeredFor("vm-a"))
 
 	data, err := os.ReadFile(r.agentIDPath)
 	require.NoError(t, err)
 	assert.Equal(t, "d6e5c1e3-d404-4caa-87f2-007a01e0813a", strings.TrimSpace(string(data)))
+}
+
+// An image clone keeps the source VM's .agent-id and must register again.
+func TestRegisteredFor(t *testing.T) {
+	r := NewResolver(t.TempDir())
+	require.NoError(t, os.WriteFile(r.agentIDPath, []byte("agent-1\n"), 0o600))
+	assert.False(t, r.registeredFor("vm-a"), "no .agent-vm-id: register again")
+
+	require.NoError(t, r.PersistAgentID("agent-1", "vm-a"))
+	assert.True(t, r.registeredFor("vm-a"))
+	assert.True(t, r.registeredFor("VM-A"), "DMI case does not matter")
+	assert.False(t, r.registeredFor("vm-b"), "a clone has another vm_id")
 }
 
 func TestReadProjectID(t *testing.T) {

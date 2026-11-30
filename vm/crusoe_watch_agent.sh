@@ -48,7 +48,7 @@ ENV_FILE="${CONFIG_DIR}/.env"
 CME_VERSION_FILE="${CONFIG_DIR}/CME_VERSION"
 # Exists while a move may have left VERSION stale. Read by cwa-updater.
 UPGRADE_PENDING_FILE="${CONFIG_DIR}/.upgrade-pending"
-# Written as the last step of a successful install.
+# Written as the last step of a successful install. The agent's cmsBootstrap.sh reads it; do not move.
 INSTALL_COMPLETE_MARKER="${CONFIG_DIR}/.install-complete"
 # Verified release assets per version, so a rollback needs no network.
 RELEASES_DIR="${CONFIG_DIR}/releases"
@@ -922,6 +922,10 @@ install_unit() {
 
     copy_asset "vm/systemctl/${name}" "$dest"
 
+    # Escape what sed treats as special in a replacement: \ and &.
+    exec_start=${exec_start//\\/\\\\}; exec_start=${exec_start//&/\\&}
+    exec_stop=${exec_stop//\\/\\\\}; exec_stop=${exec_stop//&/\\&}
+
     if [[ -n "$exec_start" ]]; then
         sed -i "s${d}@@EXEC_START@@${d}${exec_start}${d}" "$dest"
     fi
@@ -961,10 +965,15 @@ install_systemd_units() {
     fi
 
     # Vector
+    # shellcheck disable=SC2016 # literal $$ for systemd
     if [[ "$INSTALL_MODE" == "docker" ]]; then
         install_compose_unit "cwa-vector.service" "docker-compose-vector.yaml"
     else
-        install_unit "cwa-vector.service" "/usr/bin/vector --config ${VECTOR_CONFIG} --watch-config"
+        # VM ID from DMI and either token name, so an image clone works. Same as docker-compose-vector.yaml.
+        local start='export VM_ID="$$(cat /sys/class/dmi/id/product_uuid 2>/dev/null || { echo level=warn msg=product_uuid_unreadable_using_VM_ID_from_env >&2; echo $$VM_ID; })"'
+        start+=' CRUSOE_MONITORING_TOKEN="$${CRUSOE_MONITORING_TOKEN:-$$CRUSOE_AUTH_TOKEN}";'
+        start+=" exec /usr/bin/vector --config ${VECTOR_CONFIG} --watch-config"
+        install_unit "cwa-vector.service" "/bin/sh -c '${start}'"
     fi
 
     # DCGM exporter

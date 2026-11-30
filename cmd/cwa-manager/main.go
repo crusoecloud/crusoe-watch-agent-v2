@@ -32,12 +32,13 @@ import (
 	pb "gitlab.com/crusoeenergy/schemas/api/island/v2/observability"
 )
 
-var errMissingMonitoringToken = errors.New("CRUSOE_MONITORING_TOKEN is not set")
+var errMissingMonitoringToken = errors.New("CRUSOE_MONITORING_TOKEN or CRUSOE_AUTH_TOKEN is not set")
 
 const (
 	defaultCoordinatorAddr = "cwa-coordinator.crusoecloud.com:443"
 	coordinatorAddrEnv     = "CWA_COORDINATOR_ADDR" // set by the VM installer outside prod
 	monitoringTokenEnv     = "CRUSOE_MONITORING_TOKEN"
+	authTokenEnv           = "CRUSOE_AUTH_TOKEN" //nolint:gosec // env var name the agent writes at VM create
 	nodeNameEnv            = "NODE_NAME"
 	retryDelay             = 30 * time.Second
 	retryJitter            = 30 * time.Second
@@ -145,7 +146,7 @@ func runCoordinatorAgent(
 	ident *identity.Identity, resolver *identity.Resolver,
 	deps command.Deps, k8sRT *k8sRuntime, logger *slog.Logger,
 ) error {
-	token := os.Getenv(monitoringTokenEnv)
+	token := getEnvOrDefault(monitoringTokenEnv, os.Getenv(authTokenEnv))
 	if token == "" {
 		return errMissingMonitoringToken
 	}
@@ -419,7 +420,7 @@ func registerIfNeeded(
 	ident.AgentID = agentID
 	logger.Info("registered", "agent_id", agentID)
 
-	if persistErr := resolver.PersistAgentID(agentID); persistErr != nil {
+	if persistErr := resolver.PersistAgentID(agentID, ident.VMID); persistErr != nil {
 		logger.Warn("failed to persist agent_id (will re-register on restart)", "error", persistErr)
 	}
 

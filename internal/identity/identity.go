@@ -24,6 +24,8 @@ const (
 
 	// File where the agent_id is persisted after registration, under the state dir.
 	agentIDFile = ".agent-id"
+	// The vm_id the agent_id belongs to; an image clone must register again.
+	agentVMIDFile = ".agent-vm-id"
 
 	// Install mode file written by the VM installer script.
 	installModeFile = "/etc/crusoe/crusoe_watch_agent/.install-mode"
@@ -59,14 +61,17 @@ type Identity struct {
 
 // Resolver resolves identity fields from the local environment.
 type Resolver struct {
-	agentIDPath string
+	agentIDPath   string
+	agentVMIDPath string
 }
 
 // NewResolver creates a Resolver that persists the agent_id under stateDir.
-// K8s points stateDir at a writable volume; the container's root filesystem is
-// read-only.
+// K8s points stateDir at a writable volume; the container's root filesystem is read-only.
 func NewResolver(stateDir string) *Resolver {
-	return &Resolver{agentIDPath: filepath.Join(stateDir, agentIDFile)}
+	return &Resolver{
+		agentIDPath:   filepath.Join(stateDir, agentIDFile),
+		agentVMIDPath: filepath.Join(stateDir, agentVMIDFile),
+	}
 }
 
 // Resolve reads identity fields from the local environment.
@@ -88,16 +93,27 @@ func (r *Resolver) Resolve(ctx context.Context) (*Identity, error) {
 	}
 
 	agentID, err := os.ReadFile(r.agentIDPath)
-	if err == nil {
+	if err == nil && r.registeredFor(vmID) {
 		identity.AgentID = strings.TrimSpace(string(agentID))
 	}
-	// If the file doesn't exist, AgentID stays empty — caller must register.
+	// If the file doesn't exist or is for another VM, AgentID stays empty: caller must register.
 
 	return identity, nil
 }
 
-// PersistAgentID writes the agent_id to disk so it survives restarts.
-func (r *Resolver) PersistAgentID(agentID string) error {
+// registeredFor reports whether the persisted agent_id belongs to vmID.
+// Registration is idempotent per vm_id, so an extra one is harmless.
+func (r *Resolver) registeredFor(vmID string) bool {
+	data, err := os.ReadFile(r.agentVMIDPath)
+	if err != nil {
+		return false
+	}
+
+	return strings.EqualFold(strings.TrimSpace(string(data)), vmID)
+}
+
+// PersistAgentID writes the agent_id and its vm_id to disk so it survives restarts.
+func (r *Resolver) PersistAgentID(agentID, vmID string) error {
 	dir := filepath.Dir(r.agentIDPath)
 
 	//nolint:mnd // 0o750 restricts access to owner and group
@@ -110,14 +126,12 @@ func (r *Resolver) PersistAgentID(agentID string) error {
 		return fmt.Errorf("writing agent-id: %w", err)
 	}
 
+	//nolint:mnd // 0o600 matches .agent-id
+	if err := os.WriteFile(r.agentVMIDPath, []byte(vmID+"\n"), 0o600); err != nil {
+		return fmt.Errorf("writing agent-vm-id: %w", err)
+	}
+
 	return nil
-}
-
-// Registered returns true if the agent has a persisted agent_id.
-func (r *Resolver) Registered() bool {
-	_, err := os.Stat(r.agentIDPath)
-
-	return err == nil
 }
 
 func readProjectID() string {

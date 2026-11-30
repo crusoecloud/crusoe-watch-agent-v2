@@ -22,7 +22,14 @@ services:
     cap_add: [DAC_READ_SEARCH]
     security_opt: ["no-new-privileges:true"]
     read_only: true
-    entrypoint: /bin/sh -c "sleep 5 && /usr/bin/vector --config /etc/vector/vector.yaml --watch-config"
+    # VM ID from DMI and either token name, so an image clone works. Same as the native unit.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - >-
+        export VM_ID="$$(cat /host/sys/class/dmi/id/product_uuid 2>/dev/null || { echo level=warn msg=product_uuid_unreadable_using_VM_ID_from_env >&2; echo $$VM_ID; })"
+        CRUSOE_MONITORING_TOKEN="$${CRUSOE_MONITORING_TOKEN:-$$CRUSOE_AUTH_TOKEN}";
+        sleep 5 && exec /usr/bin/vector --config /etc/vector/vector.yaml --watch-config
     # Scrapes the exporters on host loopback, which is what lets them bind 127.0.0.1.
     network_mode: host
     restart: always
