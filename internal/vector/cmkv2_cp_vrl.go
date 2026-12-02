@@ -1,6 +1,13 @@
 // VRL sources for the CMKv2 control-plane (CP) pipeline (matches the k8s_vrl.go / vm_vrl.go split).
 package vector
 
+// vrlCMKv2Attributed / vrlCMKv2Unattributed are the filter conditions that split the attribution
+// transforms' output on the cmkv2_drop_reason tag they set on an unattributable record.
+const (
+	vrlCMKv2Attributed   = `!exists(.cmkv2_drop_reason)`
+	vrlCMKv2Unattributed = `exists(.cmkv2_drop_reason)`
+)
+
 // vrlCMKv2AuditSummarize parses the audit JSON and builds _msg (incl. objectRef.subresource).
 const vrlCMKv2AuditSummarize = `
 .payload = .
@@ -25,8 +32,11 @@ if exists(parsed.stageTimestamp) {
 del(.message)
 `
 
-// vrlCMKv2OperationalTag tags CP stdout from ns labels: log_source + json/klog/logrus parse, drops unattributable.
+// vrlCMKv2OperationalTag tags CP stdout from ns labels: log_source + json/klog/logrus parse. An
+// unattributable record is tagged with cmkv2_drop_reason, cmkv2_pipeline and
+// cmkv2_pod_uid (not aborted) so it goes to the local DLQ; attributed records carry none of them.
 const vrlCMKv2OperationalTag = `
+puid = string(.kubernetes.pod_uid) ?? ""
 cid = .kubernetes.namespace_labels."crusoe.ai/cluster-id"
 oid = .kubernetes.namespace_labels."crusoe.ai/org-id"
 pid = .kubernetes.namespace_labels."crusoe.ai/project-id"
@@ -122,11 +132,15 @@ if perr == null && is_object(parsed_json) {
 del(.kubernetes)
 del(.message)
 if .crusoe_cluster_id == "" || .crusoe_project_id == "" || .crusoe_org_id == "" {
-    abort
+    .cmkv2_drop_reason = "missing_namespace_labels"
+    .cmkv2_pipeline = "operational"
+    .cmkv2_pod_uid = puid
 }
 `
 
 // vrlCMKv2Attribute attributes each record: path-encoded project/cluster when present, else uid_map.
+// An unattributable record is tagged with cmkv2_drop_reason, cmkv2_pipeline and
+// cmkv2_pod_uid (not aborted) so it goes to the local DLQ; attributed records carry none of them.
 const vrlCMKv2Attribute = `
 uid = ""
 path_project = ""
@@ -149,15 +163,80 @@ if path_project != "" && path_cluster != "" {
     .crusoe_project_id = path_project
     .crusoe_cluster_id = path_cluster
     if row == null {
-        abort
+        .cmkv2_drop_reason = "path_encoded_no_org"
+        .cmkv2_pipeline = "audit"
+        .cmkv2_pod_uid = uid
+    } else {
+        .crusoe_org_id = row.org_id
     }
-    .crusoe_org_id = row.org_id
 } else if row != null {
     .crusoe_cluster_id = row.cluster_id
     .crusoe_project_id = row.project_id
     .crusoe_org_id = row.org_id
 } else {
-    # Unattributable -> drop (abort); DLQ + per-reason drop metric is a follow-up.
-    abort
+    .cmkv2_drop_reason = "no_uid_map_match"
+    .cmkv2_pipeline = "audit"
+    .cmkv2_pod_uid = uid
 }
 `
+
+// vrlCMKv2DLQStamp wraps an unattributable record for the local DLQ: the record goes under "record"
+// untouched (the replay file source rewrites top-level keys such as file and timestamp, and the
+// audit file path is what attribution reads), and the DLQ bookkeeping under "cmkv2_dlq".
+const vrlCMKv2DLQStamp = `
+meta = {
+    "reason": del(.cmkv2_drop_reason),
+    "pipeline": del(.cmkv2_pipeline),
+    "pod_uid": del(.cmkv2_pod_uid),
+    "first_seen": to_unix_timestamp(now()),
+    "attempt": 0,
+}
+. = {"cmkv2_dlq": meta, "record": .}
+`
+
+// vrlCMKv2DLQReattribute re-attributes a replayed DLQ entry against the current uid_map (the map
+// cwa-manager builds from CP pods whose namespace carries the crusoe.ai/* labels, so it covers all
+// three drop reasons). It sets cmkv2_dlq_result: recovered (the unwrapped record, with its tenant
+// ids, bound for CML), requeued (still unattributable: back to the DLQ with attempt+1, which also
+// keeps the next DLQ file's first line, the replay source's fingerprint, unique), expired (older
+// than cmkv2DLQTTLSecs: counted and discarded), or corrupt (an unreadable line). A path-encoded
+// record keeps its path project/cluster, which is authoritative; only its org comes from the map.
+const vrlCMKv2DLQReattribute = `
+env, err = parse_json(.message)
+if err != null || !is_object(env) || !is_object(env.record) || !is_object(env.cmkv2_dlq) {
+    . = {"cmkv2_dlq_result": "corrupt", "cmkv2_pipeline": "unknown"}
+} else {
+    meta = object!(env.cmkv2_dlq)
+    rec = object!(env.record)
+    pipeline = string(meta.pipeline) ?? "unknown"
+    row = get_enrichment_table_record("uid_map", {"uid": string(meta.pod_uid) ?? ""}) ?? null
+    if row != null {
+        . = rec
+        if meta.reason != "path_encoded_no_org" {
+            .crusoe_cluster_id = row.cluster_id
+            .crusoe_project_id = row.project_id
+        }
+        .crusoe_org_id = row.org_id
+        .cmkv2_dlq_result = "recovered"
+        .cmkv2_pipeline = pipeline
+    } else if to_unix_timestamp(now()) - (int(meta.first_seen) ?? 0) > ` + cmkv2DLQTTLSecs + ` {
+        . = {"cmkv2_dlq_result": "expired", "cmkv2_pipeline": pipeline}
+    } else {
+        meta.attempt = (int(meta.attempt) ?? 0) + 1
+        . = {"cmkv2_dlq": meta, "record": rec, "cmkv2_dlq_result": "requeued", "cmkv2_pipeline": pipeline}
+    }
+}
+`
+
+// vrlCMKv2DLQRestore strips the replay bookkeeping off a recovered record, so it reaches CML exactly
+// like a record attributed on first pass.
+const vrlCMKv2DLQRestore = `
+del(.cmkv2_dlq_result)
+del(.cmkv2_pipeline)
+`
+
+// Filter conditions on the replay outcome set by vrlCMKv2DLQReattribute.
+const (
+	vrlCMKv2DLQRecovered = `.cmkv2_dlq_result == "recovered"`
+	vrlCMKv2DLQRequeued  = `.cmkv2_dlq_result == "requeued"`
+)

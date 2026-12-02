@@ -2,6 +2,7 @@ package vector
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -49,7 +50,7 @@ func TestCMKv2CP_AuditSourceMatchesLegacyAndPathEncoded(t *testing.T) {
 	assert.Contains(t, globs, base+"/*/*/audit*.log", "Delta A path-encoded audit files")
 }
 
-// TestCMKv2CP_AttributionPrefersPathThenUIDMap: path-encoded tenant wins, else uid_map, else drop.
+// TestCMKv2CP_AttributionPrefersPathThenUIDMap: path-encoded tenant wins, else uid_map, else tagged for drop.
 func TestCMKv2CP_AttributionPrefersPathThenUIDMap(t *testing.T) {
 	cfg := renderCP(t, cpTestConfig())
 
@@ -65,8 +66,10 @@ func TestCMKv2CP_AttributionPrefersPathThenUIDMap(t *testing.T) {
 	assert.Contains(t, vrl, ".crusoe_cluster_id = path_cluster")
 	// Fallback to the pod-UID uid_map (legacy audit files + operational stdout).
 	assert.Contains(t, vrl, `get_enrichment_table_record("uid_map"`)
-	// Unattributable records are dropped.
-	assert.Contains(t, vrl, "abort")
+	// Unattributable records are tagged with a per-reason drop tag, not aborted (an abort is uncounted).
+	assert.NotContains(t, vrl, "abort")
+	assert.Contains(t, vrl, `.cmkv2_drop_reason = "path_encoded_no_org"`)
+	assert.Contains(t, vrl, `.cmkv2_drop_reason = "no_uid_map_match"`)
 }
 
 // TestCMKv2CP_AuditSummaryAddsSubresourceToMsg: summary folds objectRef.subresource into _msg.
@@ -119,15 +122,71 @@ func TestCMKv2CP_OperationalTagBuildsMsgFromNamespaceLabels(t *testing.T) {
 	assert.NotContains(t, vrl, "get_enrichment_table_record") // operational does NOT use the uid_map
 	assert.Contains(t, vrl, `.log_source = "k8s_apiserver"`)
 	assert.Contains(t, vrl, "._msg")
+	assert.NotContains(t, vrl, "abort")
+	assert.Contains(t, vrl, `.cmkv2_drop_reason = "missing_namespace_labels"`)
+}
 
-	// Sink consumes both audit (via attribute) and operational (via its tag transform).
-	sink := getSinks(cfg)["cmkv2_cml"].(map[string]any)
-	sinkInputs := make([]string, 0)
-	for _, in := range sink["inputs"].([]any) {
-		sinkInputs = append(sinkInputs, in.(string))
+// stringList converts a YAML-decoded list to []string.
+func stringList(t *testing.T, v any) []string {
+	t.Helper()
+	items, ok := v.([]any)
+	require.True(t, ok, "expected a list, got %T", v)
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		out = append(out, item.(string))
 	}
-	assert.Contains(t, sinkInputs, "cmkv2_attribute")
-	assert.Contains(t, sinkInputs, "cmkv2_tag_operational")
+	return out
+}
+
+// TestCMKv2CP_DropsSplitCountedAndKeptOffTheSink: tagged records are filtered off the sink path and
+// counted per reason; the sink gets the cmkv2_ready filters plus records recovered from the DLQ.
+func TestCMKv2CP_DropsSplitCountedAndKeptOffTheSink(t *testing.T) {
+	cfg := renderCP(t, cpTestConfig())
+	transforms := getTransforms(cfg)
+
+	// The audit filter keeps the name the CMLVectorCPLogsDroppedNoAttribution alert matches, and
+	// reads audit only so operational volume can't dilute the alert's discarded/received ratio.
+	ready := transforms["cmkv2_ready"].(map[string]any)
+	assert.Equal(t, "filter", ready["type"])
+	assert.Equal(t, []string{"cmkv2_attribute"}, stringList(t, ready["inputs"]))
+	assert.Equal(t, `!exists(.cmkv2_drop_reason)`, ready["condition"])
+
+	readyOp := transforms["cmkv2_ready_operational"].(map[string]any)
+	assert.Equal(t, "filter", readyOp["type"])
+	assert.Equal(t, []string{"cmkv2_tag_operational"}, stringList(t, readyOp["inputs"]))
+	assert.Equal(t, `!exists(.cmkv2_drop_reason)`, readyOp["condition"])
+
+	drops := transforms["cmkv2_drops"].(map[string]any)
+	assert.Equal(t, "filter", drops["type"])
+	assert.ElementsMatch(t, []string{"cmkv2_attribute", "cmkv2_tag_operational"}, stringList(t, drops["inputs"]))
+	assert.Equal(t, `exists(.cmkv2_drop_reason)`, drops["condition"])
+
+	metric := transforms["cmkv2_drop_metric"].(map[string]any)
+	assert.Equal(t, "log_to_metric", metric["type"])
+	assert.Equal(t, []string{"cmkv2_drops"}, stringList(t, metric["inputs"]))
+	defs := metric["metrics"].([]any)
+	require.Len(t, defs, 1)
+	def := defs[0].(map[string]any)
+	assert.Equal(t, "counter", def["type"])
+	assert.Equal(t, "cp_records_unattributed_total", def["name"])
+	assert.Equal(t, "cwa", def["namespace"])
+	assert.Equal(t, map[string]any{
+		"reason":   "{{ cmkv2_drop_reason }}",
+		"pipeline": "{{ cmkv2_pipeline }}",
+	}, def["tags"])
+
+	// Only attributed records reach CML: on first pass, or recovered from the DLQ.
+	sink := getSinks(cfg)["cmkv2_cml"].(map[string]any)
+	assert.ElementsMatch(t, []string{"cmkv2_ready", "cmkv2_ready_operational", "cmkv2_dlq_restore"},
+		stringList(t, sink["inputs"]))
+
+	// The CP counters are exported next to Vector's internal metrics (job=cwa-cp-vector scrapes them).
+	exporter := getSinks(cfg)["internal_metrics_exporter"].(map[string]any)
+	assert.ElementsMatch(t, []string{"internal_metrics", "cmkv2_drop_metric", "cmkv2_dlq_replay_metric"},
+		stringList(t, exporter["inputs"]))
+	// The sparse drop counter must not expire between bursts, nor freeze at the last drop's timestamp.
+	assert.Equal(t, 86400, exporter["flush_period_secs"])
+	assert.Equal(t, true, exporter["suppress_timestamp"])
 }
 
 // TestCMKv2CP_PipelineWiredEndToEnd: CP pipeline renders its sources, uid_map table, and sinks.
@@ -148,4 +207,60 @@ func TestCMKv2CP_PipelineWiredEndToEnd(t *testing.T) {
 	tables, ok := cfg["enrichment_tables"].(map[string]any)
 	require.True(t, ok, "enrichment_tables must be present")
 	assert.Contains(t, tables, "uid_map")
+}
+
+// TestCMKv2CP_DLQBoundedAndReplayed: unattributable records go to a non-blocking local DLQ under
+// vector.CPDLQPendingDir and are read back from vector.CPDLQReplayDir for re-attribution.
+func TestCMKv2CP_DLQBoundedAndReplayed(t *testing.T) {
+	cfg := renderCP(t, cpTestConfig())
+	transforms := getTransforms(cfg)
+	sinks := getSinks(cfg)
+	sources := getSources(cfg)
+
+	stamp := transforms["cmkv2_dlq_stamp"].(map[string]any)
+	assert.Equal(t, []string{"cmkv2_drops"}, stringList(t, stamp["inputs"]))
+
+	dlq := sinks["cmkv2_dlq"].(map[string]any)
+	assert.Equal(t, "file", dlq["type"])
+	assert.ElementsMatch(t, []string{"cmkv2_dlq_stamp", "cmkv2_dlq_requeue"}, stringList(t, dlq["inputs"]))
+	assert.Equal(t, CPDLQPendingDir+"/%Y%m%dT%H%M.ndjson", dlq["path"])
+	// A full DLQ drops the newest entry: it must never backpressure the CP log pipeline.
+	buffer := dlq["buffer"].(map[string]any)
+	assert.Equal(t, "memory", buffer["type"])
+	assert.Equal(t, "drop_newest", buffer["when_full"])
+	// cwa-manager only moves a file settled past the sink's idle timeout plus its minute.
+	assert.Less(t, time.Duration(dlq["idle_timeout_secs"].(int))*time.Second+time.Minute, CPDLQSettleAge)
+
+	replay := sources["cmkv2_dlq_replay"].(map[string]any)
+	assert.Equal(t, "file", replay["type"])
+	assert.Equal(t, []string{CPDLQReplayDir + "/*.ndjson"}, stringList(t, replay["include"]))
+	assert.Equal(t, "beginning", replay["read_from"])
+	assert.NotZero(t, replay["remove_after_secs"], "replayed files are deleted once read")
+	assert.Greater(t, replay["max_line_bytes"], 100<<10, "an entry wraps a summarized audit record")
+
+	reattr := transforms["cmkv2_dlq_reattribute"].(map[string]any)
+	assert.Equal(t, []string{"cmkv2_dlq_replay"}, stringList(t, reattr["inputs"]))
+	assert.Contains(t, reattr["source"], `get_enrichment_table_record("uid_map"`)
+	assert.Contains(t, reattr["source"], "21600", "6h TTL")
+
+	for name, cond := range map[string]string{
+		"cmkv2_dlq_requeue":   `.cmkv2_dlq_result == "requeued"`,
+		"cmkv2_dlq_recovered": `.cmkv2_dlq_result == "recovered"`,
+	} {
+		filter := transforms[name].(map[string]any)
+		assert.Equal(t, "filter", filter["type"], name)
+		assert.Equal(t, []string{"cmkv2_dlq_reattribute"}, stringList(t, filter["inputs"]), name)
+		assert.Equal(t, cond, filter["condition"], name)
+	}
+	restore := transforms["cmkv2_dlq_restore"].(map[string]any)
+	assert.Equal(t, []string{"cmkv2_dlq_recovered"}, stringList(t, restore["inputs"]))
+
+	metric := transforms["cmkv2_dlq_replay_metric"].(map[string]any)
+	assert.Equal(t, "log_to_metric", metric["type"])
+	def := metric["metrics"].([]any)[0].(map[string]any)
+	assert.Equal(t, "cp_dlq_replayed_total", def["name"])
+	assert.Equal(t, map[string]any{
+		"result":   "{{ cmkv2_dlq_result }}",
+		"pipeline": "{{ cmkv2_pipeline }}",
+	}, def["tags"])
 }

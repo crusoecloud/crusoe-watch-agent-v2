@@ -86,6 +86,9 @@ func (w *Watcher) Run(ctx context.Context) error {
 	// CMKv2 CP: seed uid_map.csv before any config is written so Vector never starts against a missing file.
 	if w.snapshotCfg().CMKv2CPEnabled {
 		w.seedUIDMap(ctx)
+
+		// Keep the local DLQ of unattributable CP records cycling (replay) and bounded (size cap).
+		go w.runCPDLQ(ctx)
 	}
 
 	// Preserve existing config on disk as baseline so Vector can start before we reach the K8s API.

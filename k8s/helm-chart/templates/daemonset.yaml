@@ -129,6 +129,10 @@ spec:
             - name: kubelet-pods
               mountPath: /var/lib/kubelet/pods
               readOnly: true
+            # Local DLQ for CP records not yet attributable (vector.CPDLQDir): Vector writes and
+            # replays entries here; cwa-manager moves settled files to replay and caps the size.
+            - name: cp-dlq
+              mountPath: /var/lib/cwa-cp-dlq
             {{- end }}
           resources:
             {{- toYaml .Values.resources.vector | nindent 12 }}
@@ -277,6 +281,10 @@ spec:
               readOnly: true
             - name: cwa-state
               mountPath: /var/lib/cwa-manager
+            {{- if .Values.cmkv2Cp.enabled }}
+            - name: cp-dlq
+              mountPath: /var/lib/cwa-cp-dlq
+            {{- end }}
             # Shared with the report-runner DaemonSet on bundled-driver GPU nodes: the
             # runner writes the socket + archive here, cwa-manager dials it and uploads.
             - name: bug-report-shared
@@ -325,6 +333,11 @@ spec:
           hostPath:
             path: /var/lib/kubelet/pods
             type: Directory
+        # Survives pod restarts, so a DLQ'd CP record outlives a Vector restart.
+        - name: cp-dlq
+          hostPath:
+            path: /var/lib/cwa-cp-dlq
+            type: DirectoryOrCreate
         {{- end }}
         # Persistent state for the last-applied control-plane config
         # (survives pod restarts, not node reimage).

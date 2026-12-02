@@ -97,7 +97,8 @@ variables:
     # A credential miss must fail the job rather than block on a password prompt.
     - export GIT_TERMINAL_PROMPT=0
 
-# Renders the VM and K8s Vector config variants and runs `vector validate` on each.
+# Renders the VM and K8s Vector config variants and runs `vector validate` on each, then the CMKv2
+# CP `vector test` suite.
 vector:validate:
   stage: test
   image: ${CI_IMAGE}:${CI_IMAGE_TAG}
@@ -113,7 +114,7 @@ vector:validate:
     - apt-get update && apt-get install -y --no-install-recommends "vector=${VECTOR_VERSION}-1"
     - vector --version
   script:
-    - make vector-validate
+    - make vector-test
   rules:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
       changes:

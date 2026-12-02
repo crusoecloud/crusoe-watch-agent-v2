@@ -98,6 +98,16 @@ vector-validate:
 	 echo "Validating k8s-cmkv2cp"; \
 	 vector validate --no-environment ${BUILDDIR}/vector-configs/k8s-cmkv2cp.yaml || exit 1'
 
+# Runs the CMKv2 CP `vector test` suite against the rendered CP config, with uid_map.csv pointed at
+# the suite's fixture (the rendered config reads it from /etc/vector).
+.PHONY: vector-test
+vector-test: vector-validate
+	@sed 's#/etc/vector/uid_map.csv#$(CURDIR)/internal/vector/testdata/cmkv2_uid_map.csv#' \
+	    ${BUILDDIR}/vector-configs/k8s-cmkv2cp.yaml > ${BUILDDIR}/vector-configs/k8s-cmkv2cp-test.yaml
+	@echo "Testing k8s-cmkv2cp"
+	@CMKV2_CP_LOG_TOKEN=test-token vector test \
+	    ${BUILDDIR}/vector-configs/k8s-cmkv2cp-test.yaml internal/vector/testdata/cmkv2_cp_vector_test.yaml
+
 .PHONY: clean
 clean:
 	@rm -rf ${BUILDDIR}

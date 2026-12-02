@@ -1,0 +1,230 @@
+# `vector test` suite for the CMKv2 CP pipeline (make vector-test). Runs against the rendered
+# `vector-config-dump --platform=k8s --cmkv2cp` config with uid_map.csv swapped for the fixture
+# below. uid-known -> (c-1, p-1, o-1); any other pod uid is unattributable.
+tests:
+  - name: audit path-encoded + known uid is attributed and carries no drop fields
+    inputs:
+      - insert_at: cmkv2_attribute
+        type: vrl
+        source: |
+          .file = "/var/lib/kubelet/pods/uid-known/volumes/kubernetes.io~empty-dir/audit-logs/p-9/c-9/audit.log"
+          ._msg = "ok"
+    outputs:
+      - extract_from: cmkv2_ready
+        conditions:
+          - type: vrl
+            source: |
+              assert_eq!(.crusoe_project_id, "p-9")
+              assert_eq!(.crusoe_cluster_id, "c-9")
+              assert_eq!(.crusoe_org_id, "o-1")
+              assert!(!exists(.cmkv2_drop_reason))
+              assert!(!exists(.cmkv2_pipeline))
+              assert!(!exists(.cmkv2_pod_uid))
+    no_outputs_from: [cmkv2_drops]
+
+  - name: legacy audit + known uid is attributed from uid_map
+    inputs:
+      - insert_at: cmkv2_attribute
+        type: vrl
+        source: |
+          .file = "/var/lib/kubelet/pods/uid-known/volumes/kubernetes.io~empty-dir/audit-logs/audit.log"
+    outputs:
+      - extract_from: cmkv2_ready
+        conditions:
+          - type: vrl
+            source: |
+              assert_eq!(.crusoe_project_id, "p-1")
+              assert_eq!(.crusoe_cluster_id, "c-1")
+              assert!(!exists(.cmkv2_drop_reason))
+    no_outputs_from: [cmkv2_drops]
+
+  - name: operational with namespace labels is attributed and carries no drop fields
+    inputs:
+      - insert_at: cmkv2_tag_operational
+        type: vrl
+        source: |
+          .message = "plain line"
+          .kubernetes.container_name = "etcd"
+          .kubernetes.pod_uid = "uid-op"
+          .kubernetes.namespace_labels."crusoe.ai/cluster-id" = "c-2"
+          .kubernetes.namespace_labels."crusoe.ai/project-id" = "p-2"
+          .kubernetes.namespace_labels."crusoe.ai/org-id" = "o-2"
+    outputs:
+      - extract_from: cmkv2_ready_operational
+        conditions:
+          - type: vrl
+            source: |
+              assert_eq!(.crusoe_org_id, "o-2")
+              assert_eq!(.log_source, "k8s_etcd")
+              assert!(!exists(.cmkv2_drop_reason))
+              assert!(!exists(.cmkv2_pipeline))
+              assert!(!exists(.cmkv2_pod_uid))
+    no_outputs_from: [cmkv2_drops]
+
+  - name: path-encoded audit + unknown uid is counted and wrapped for the DLQ
+    inputs:
+      - insert_at: cmkv2_attribute
+        type: vrl
+        source: |
+          .file = "/var/lib/kubelet/pods/uid-new/volumes/kubernetes.io~empty-dir/audit-logs/p-9/c-9/audit.log"
+          ._msg = "late"
+    outputs:
+      - extract_from: cmkv2_drop_metric
+        conditions:
+          - type: vrl
+            source: |
+              assert_eq!(.name, "cp_records_unattributed_total")
+              assert_eq!(.namespace, "cwa")
+              assert_eq!(.tags.reason, "path_encoded_no_org")
+              assert_eq!(.tags.pipeline, "audit")
+      - extract_from: cmkv2_dlq_stamp
+        conditions:
+          - type: vrl
+            source: |
+              assert_eq!(.cmkv2_dlq.reason, "path_encoded_no_org")
+              assert_eq!(.cmkv2_dlq.pipeline, "audit")
+              assert_eq!(.cmkv2_dlq.pod_uid, "uid-new")
+              assert_eq!(.cmkv2_dlq.attempt, 0)
+              assert!(is_integer(.cmkv2_dlq.first_seen))
+              # The record is kept as is: its file path is what replay re-attribution reads.
+              assert_eq!(.record.file, "/var/lib/kubelet/pods/uid-new/volumes/kubernetes.io~empty-dir/audit-logs/p-9/c-9/audit.log")
+              assert_eq!(.record.crusoe_project_id, "p-9")
+              assert!(!exists(.record.cmkv2_drop_reason))
+              assert!(!exists(.record.cmkv2_pod_uid))
+    no_outputs_from: [cmkv2_ready]
+
+  - name: legacy audit + unknown uid goes to the DLQ as no_uid_map_match
+    inputs:
+      - insert_at: cmkv2_attribute
+        type: vrl
+        source: |
+          .file = "/var/lib/kubelet/pods/uid-new/volumes/kubernetes.io~empty-dir/audit-logs/audit.log"
+    outputs:
+      - extract_from: cmkv2_dlq_stamp
+        conditions:
+          - type: vrl
+            source: |
+              assert_eq!(.cmkv2_dlq.reason, "no_uid_map_match")
+              assert_eq!(.cmkv2_dlq.pod_uid, "uid-new")
+    no_outputs_from: [cmkv2_ready]
+
+  - name: operational without namespace labels keeps its pod uid for the DLQ
+    inputs:
+      - insert_at: cmkv2_tag_operational
+        type: vrl
+        source: |
+          .message = "I1130 controller started"
+          .kubernetes.container_name = "kube-apiserver"
+          .kubernetes.pod_uid = "uid-known"
+    outputs:
+      - extract_from: cmkv2_dlq_stamp
+        conditions:
+          - type: vrl
+            source: |
+              assert_eq!(.cmkv2_dlq.reason, "missing_namespace_labels")
+              assert_eq!(.cmkv2_dlq.pipeline, "operational")
+              assert_eq!(.cmkv2_dlq.pod_uid, "uid-known")
+              assert!(!exists(.record.kubernetes))
+    no_outputs_from: [cmkv2_ready_operational]
+
+  - name: replayed legacy audit entry is recovered once its uid is in uid_map
+    inputs:
+      - insert_at: cmkv2_dlq_reattribute
+        type: vrl
+        source: |
+          rec = {"file": "/var/lib/kubelet/pods/uid-known/volumes/kubernetes.io~empty-dir/audit-logs/audit.log", "_msg": "late", "timestamp": "2026-01-01T00:00:00Z", "payload": {"a": 1}}
+          .message = encode_json({"cmkv2_dlq": {"reason": "no_uid_map_match", "pipeline": "audit", "pod_uid": "uid-known", "first_seen": to_unix_timestamp(now()), "attempt": 2}, "record": rec})
+          .file = "/var/lib/cwa-cp-dlq/replay/20261130T0000.ndjson"
+          .timestamp = now()
+    outputs:
+      - extract_from: cmkv2_dlq_restore
+        conditions:
+          - type: vrl
+            source: |
+              assert_eq!(.crusoe_cluster_id, "c-1")
+              assert_eq!(.crusoe_project_id, "p-1")
+              assert_eq!(.crusoe_org_id, "o-1")
+              # The original record comes back unchanged, not the replay file's metadata.
+              assert_eq!(.file, "/var/lib/kubelet/pods/uid-known/volumes/kubernetes.io~empty-dir/audit-logs/audit.log")
+              assert_eq!(.timestamp, "2026-01-01T00:00:00Z")
+              assert_eq!(.payload.a, 1)
+              assert!(!exists(.message))
+              assert!(!exists(.cmkv2_dlq_result))
+              assert!(!exists(.cmkv2_pipeline))
+              assert!(!exists(.cmkv2_dlq))
+      - extract_from: cmkv2_dlq_replay_metric
+        conditions:
+          - type: vrl
+            source: |
+              assert_eq!(.name, "cp_dlq_replayed_total")
+              assert_eq!(.tags.result, "recovered")
+              assert_eq!(.tags.pipeline, "audit")
+    no_outputs_from: [cmkv2_dlq_requeue]
+
+  - name: replayed path-encoded entry keeps its path tenant and takes only the org from uid_map
+    inputs:
+      - insert_at: cmkv2_dlq_reattribute
+        type: vrl
+        source: |
+          rec = {"file": "/var/lib/kubelet/pods/uid-known/volumes/kubernetes.io~empty-dir/audit-logs/p-9/c-9/audit.log", "crusoe_project_id": "p-9", "crusoe_cluster_id": "c-9"}
+          .message = encode_json({"cmkv2_dlq": {"reason": "path_encoded_no_org", "pipeline": "audit", "pod_uid": "uid-known", "first_seen": to_unix_timestamp(now()), "attempt": 0}, "record": rec})
+    outputs:
+      - extract_from: cmkv2_dlq_restore
+        conditions:
+          - type: vrl
+            source: |
+              assert_eq!(.crusoe_project_id, "p-9")
+              assert_eq!(.crusoe_cluster_id, "c-9")
+              assert_eq!(.crusoe_org_id, "o-1")
+
+  - name: replayed entry still unattributable is requeued with attempt+1
+    inputs:
+      - insert_at: cmkv2_dlq_reattribute
+        type: vrl
+        source: |
+          .message = encode_json({"cmkv2_dlq": {"reason": "missing_namespace_labels", "pipeline": "operational", "pod_uid": "uid-new", "first_seen": to_unix_timestamp(now()) - 60, "attempt": 3}, "record": {"_msg": "still waiting"}})
+    outputs:
+      - extract_from: cmkv2_dlq_requeue
+        conditions:
+          - type: vrl
+            source: |
+              assert_eq!(.cmkv2_dlq.attempt, 4)
+              assert_eq!(.cmkv2_dlq.reason, "missing_namespace_labels")
+              assert_eq!(.cmkv2_dlq.pod_uid, "uid-new")
+              assert_eq!(.record._msg, "still waiting")
+      - extract_from: cmkv2_dlq_replay_metric
+        conditions:
+          - type: vrl
+            source: |
+              assert_eq!(.tags.result, "requeued")
+              assert_eq!(.tags.pipeline, "operational")
+    no_outputs_from: [cmkv2_dlq_restore]
+
+  - name: replayed entry past the TTL expires
+    inputs:
+      - insert_at: cmkv2_dlq_reattribute
+        type: vrl
+        source: |
+          .message = encode_json({"cmkv2_dlq": {"reason": "no_uid_map_match", "pipeline": "audit", "pod_uid": "uid-new", "first_seen": to_unix_timestamp(now()) - 21601, "attempt": 120}, "record": {"_msg": "gone"}})
+    outputs:
+      - extract_from: cmkv2_dlq_replay_metric
+        conditions:
+          - type: vrl
+            source: |
+              assert_eq!(.tags.result, "expired")
+              assert_eq!(.tags.pipeline, "audit")
+    no_outputs_from: [cmkv2_dlq_restore, cmkv2_dlq_requeue]
+
+  - name: an unreadable replay line is counted as corrupt
+    inputs:
+      - insert_at: cmkv2_dlq_reattribute
+        type: vrl
+        source: |
+          .message = "{\"cmkv2_dlq\": {\"reason\": \"no_uid_ma"
+    outputs:
+      - extract_from: cmkv2_dlq_replay_metric
+        conditions:
+          - type: vrl
+            source: |
+              assert_eq!(.tags.result, "corrupt")
+    no_outputs_from: [cmkv2_dlq_restore, cmkv2_dlq_requeue]
