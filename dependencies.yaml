@@ -14,7 +14,7 @@ cwa-manager: "2026.11.30-c2e33a24"
 
 # cwa-updater: upgrade executor. K8s: single-replica Deployment (cwa-updater chart).
 # Tag format: YYYY.MM.DD-<short-sha>.
-cwa-updater: "2026.11.12-31c89c8e"
+cwa-updater: "2026.11.24-dd840028"
 
 # report-runner: docker-mode bug-report sidecar (NVIDIA + AMD images share this pin).
 # Tag format: YYYY.MM.DD-<short-sha>.
