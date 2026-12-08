@@ -53,7 +53,7 @@ type NodeLabels struct {
 	PodID        string
 	ProjectID    string
 	Hostname     string
-	ScrapeLabels map[string]string // ScrapeLabels are the sanitized node labels put on the kubelet series.
+	ScrapeLabels map[string]string // ScrapeLabels are the sanitized node labels; kubeletNodeLabels picks.
 }
 
 // ExporterConfig holds runtime parameters for a single exporter type.
@@ -295,13 +295,13 @@ func buildStaticConfig(sources, transforms, sinks map[string]any, cfg K8sConfig)
 		runtime:      cfg.KubeletMetrics,
 		name:         "kubelet_metrics",
 		job:          jobKubeletMetrics,
-		scrapeLabels: cfg.NodeLabels.ScrapeLabels,
+		scrapeLabels: kubeletNodeLabels(cfg.NodeLabels.ScrapeLabels),
 	})
 	applyKubeletScrape(sources, transforms, sinks, cfg, kubeletScrapeSpec{
 		runtime:      cfg.Cadvisor,
 		name:         "kubelet_cadvisor",
 		job:          jobCadvisor,
-		scrapeLabels: cadvisorNodeLabels(cfg.NodeLabels.ScrapeLabels),
+		scrapeLabels: kubeletNodeLabels(cfg.NodeLabels.ScrapeLabels),
 	})
 }
 
@@ -547,12 +547,12 @@ func applyKubeletScrape(sources, transforms, sinks map[string]any, cfg K8sConfig
 	sinks[spec.name+"_sink"] = sink
 }
 
-// cadvisorNodeLabels keeps a subset of the node labels, since cAdvisor series are numerous.
-func cadvisorNodeLabels(nodeLabels map[string]string) map[string]string {
+// kubeletNodeLabels keeps a subset of the node labels, since kubelet series are numerous.
+func kubeletNodeLabels(nodeLabels map[string]string) map[string]string {
 	kept := make(map[string]string)
 	for key, val := range nodeLabels {
 		if strings.HasPrefix(key, "crusoe_ai_") || strings.HasPrefix(key, "kubernetes_io_") ||
-			key == "node_kubernetes_io_instance_type" {
+			key == "node_kubernetes_io_instance_type" || key == "cell_display_name" {
 
 			kept[key] = val
 		}

@@ -9,7 +9,10 @@ metadata:
   labels:
     {{- include "cwa.labels" . | nindent 4 }}
 spec:
-  podSelector: {}
+  # Only this release's pods; other workloads share the namespace.
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
   policyTypes:
     - Ingress
     {{- if $np.defaultDeny.egress }}

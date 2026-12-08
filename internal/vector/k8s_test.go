@@ -639,7 +639,7 @@ func kubeletTestConfig() K8sConfig {
 	return k
 }
 
-// kubelet /metrics carries every node label.
+// kubelet /metrics keeps only a subset of the node labels, as cAdvisor does.
 func TestApplyKubeletMetrics(t *testing.T) {
 	cfg := buildAndParse(t, nil, nil, kubeletTestConfig())
 
@@ -649,8 +649,9 @@ func TestApplyKubeletMetrics(t *testing.T) {
 	assert.Equal(t, map[string]any{"strategy": "bearer", "token": "${KUBELET_TOKEN}"}, src["auth"])
 
 	source := getTransforms(cfg)["enrich_kubelet_metrics"].(map[string]any)["source"]
+	assert.Contains(t, source, `.tags.kubernetes_io_hostname = "test-node"`)
 	assert.Contains(t, source, `.tags.cell_display_name = "example-cell"`)
-	assert.Contains(t, source, `.tags.feature_node_kubernetes_io_memory_numa = "true"`)
+	assert.NotContains(t, source, "feature_node_kubernetes_io")
 	assert.Contains(t, source, `.tags.instance = "test-node"`)
 	assert.Contains(t, source, `.tags.job = "kubernetes-nodes"`)
 	assert.Contains(t, source, `.tags.internal_only = "true"`)
@@ -660,7 +661,7 @@ func TestApplyKubeletMetrics(t *testing.T) {
 	assert.Contains(t, sink["endpoint"].(string), "/cluster")
 }
 
-// cAdvisor keeps only a subset of the node labels.
+// cAdvisor keeps the same subset of the node labels.
 func TestApplyCadvisor(t *testing.T) {
 	cfg := buildAndParse(t, nil, nil, kubeletTestConfig())
 
@@ -670,7 +671,7 @@ func TestApplyCadvisor(t *testing.T) {
 
 	source := getTransforms(cfg)["enrich_kubelet_cadvisor"].(map[string]any)["source"]
 	assert.Contains(t, source, `.tags.kubernetes_io_hostname = "test-node"`)
-	assert.NotContains(t, source, "cell_display_name")
+	assert.Contains(t, source, `.tags.cell_display_name = "example-cell"`)
 	assert.NotContains(t, source, "feature_node_kubernetes_io")
 	assert.Contains(t, source, `.tags.job = "kubernetes-nodes-cadvisor"`)
 

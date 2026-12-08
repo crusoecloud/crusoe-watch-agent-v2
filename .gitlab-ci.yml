@@ -109,7 +109,7 @@ vector:validate:
     - VECTOR_VERSION=$(grep '^vector:' dependencies.yaml | awk '{print $2}' | tr -d '"')
     # Vector from Datadog's apt repo, so apt verifies the package against the keyring.
     - install -m 0755 -d /etc/apt/keyrings
-    - curl -fsSL -o /etc/apt/keyrings/vector.asc https://keys.datadoghq.com/DATADOG_APT_KEY_CURRENT.public
+    - curl -fsSL -o /etc/apt/keyrings/vector.asc https://install.datadoghq.com/vector/keys/vector-packages.asc
     - echo "deb [signed-by=/etc/apt/keyrings/vector.asc] https://apt.vector.dev/ stable vector-0" > /etc/apt/sources.list.d/vector.list
     - apt-get update && apt-get install -y --no-install-recommends "vector=${VECTOR_VERSION}-1"
     - vector --version

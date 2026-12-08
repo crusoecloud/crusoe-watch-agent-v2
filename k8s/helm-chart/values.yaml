@@ -184,7 +184,7 @@ reportRunner:
 # templates/networkpolicy.yaml.
 networkPolicy:
   enabled: true
-  # Namespace-wide baseline.
+  # Baseline for this release's pods. Other pods in the namespace are not selected.
   defaultDeny:
     ingress: true
     egress: false

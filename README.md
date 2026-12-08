@@ -103,3 +103,14 @@ helm install crusoe-watch-agent \
   oci://ghcr.io/crusoecloud/crusoe-watch-agent-v2/charts/crusoe-watch-agent \
   --namespace crusoe-system
 ```
+
+If a node is NotReady, the uninstall waits on its Terminating v1 pods. Force
+delete them so the uninstall can finish:
+
+```bash
+kubectl get pods -n crusoe-system -o wide | grep Terminating
+kubectl delete pod <pod> -n crusoe-system --grace-period=0 --force
+```
+
+Do not install v2 until `kubectl get daemonsets -n crusoe-system` shows no v1
+DaemonSets. Otherwise the install fails with a server-side apply conflict.
