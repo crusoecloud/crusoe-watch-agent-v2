@@ -32,7 +32,7 @@ token-job: "v0.2.35"
 vector: "0.55.0"
 
 # crusoe-metrics-exporter: object-store metrics for VM (docker + native).
-crusoe-metrics-exporter: "0.2.9"
+crusoe-metrics-exporter: "0.3.2"
 
 # dcgm-exporter upstream release, as <DCGM version>-<exporter version>.
 dcgm-exporter-release: "4.6.1-4.8.4"
