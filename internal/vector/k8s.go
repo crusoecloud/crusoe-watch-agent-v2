@@ -11,6 +11,16 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+// Vector's directory secret backend. cwa-manager writes the active credential
+// to this file. Vector mounts the shared volume at /etc/vector and re-reads the
+// file on every config reload.
+const (
+	credentialBackend     = "cwa"
+	credentialKey         = "token"
+	credentialRef         = "SECRET[" + credentialBackend + "." + credentialKey + "]"
+	credentialSecretsPath = "/etc/vector/secrets" //nolint:gosec // G101: a path, not a credential
+)
+
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
@@ -226,6 +236,14 @@ func GenerateK8sBase(cfg K8sConfig) map[string]any {
 		applyCMKv2CP(baseCfg, cfg)
 
 		return baseCfg
+	}
+
+	baseCfg["secret"] = map[string]any{
+		credentialBackend: map[string]any{
+			"type":                       "directory",
+			"path":                       credentialSecretsPath,
+			"remove_trailing_whitespace": true,
+		},
 	}
 
 	buildStaticConfig(sources, transforms, sinks, cfg)
@@ -775,7 +793,7 @@ func buildLogsSink(cfg K8sConfig) map[string]any {
 	opts := httpLogSinkOpts{
 		inputs: []string{"enrich_logs"},
 		uri:    cfg.logsEndpoint(),
-		token:  "${CRUSOE_MONITORING_TOKEN}",
+		token:  credentialRef,
 		headers: map[string]any{
 			"X-Crusoe-Vm-Id": "${VM_ID:-unknown}",
 			"User-Agent":     "CrusoeWatchAgent/CMK-${AGENT_VERSION}",
@@ -798,7 +816,7 @@ func buildPromRemoteWriteSink(endpoint, tenantID string, proxy ProxyConfig) map[
 		"type":        "prometheus_remote_write",
 		"endpoint":    endpoint,
 		"tenant_id":   tenantID,
-		"auth":        map[string]any{"strategy": "bearer", "token": "${CRUSOE_MONITORING_TOKEN}"},
+		"auth":        map[string]any{"strategy": "bearer", "token": credentialRef},
 		"healthcheck": map[string]any{"enabled": false},
 		"compression": "snappy",
 		"request": map[string]any{

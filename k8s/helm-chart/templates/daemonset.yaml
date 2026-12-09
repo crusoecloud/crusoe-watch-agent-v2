@@ -81,12 +81,6 @@ spec:
             # Cell identifier stamped on the CML sink header (app-generator injects global.cluster per cell).
             - name: CRUSOE_CELL
               value: {{ .Values.global.cluster | default "unknown" | quote }}
-            {{- else }}
-            - name: CRUSOE_MONITORING_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "cwa.monitoringSecretName" . }}
-                  key: CRUSOE_MONITORING_TOKEN
             {{- end }}
             - name: AGENT_VERSION
               value: {{ .Chart.AppVersion | quote }}
@@ -177,11 +171,13 @@ spec:
             - name: CWA_UPDATER_PORT
               value: {{ .Values.cwaUpdater.port | quote }}
             {{- if not .Values.cmkv2Cp.enabled }}
+            # Fallback only: service-account clusters may not have this Secret.
             - name: CRUSOE_MONITORING_TOKEN
               valueFrom:
                 secretKeyRef:
                   name: {{ include "cwa.monitoringSecretName" . }}
                   key: CRUSOE_MONITORING_TOKEN
+                  optional: true
             {{- end }}
             - name: CMS_ENDPOINT
               value: {{ .Values.cmsEndpoint | quote }}

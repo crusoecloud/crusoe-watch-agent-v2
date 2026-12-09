@@ -62,6 +62,7 @@ type Watcher struct {
 	mu          sync.Mutex
 	lastHash    [sha256.Size]byte
 	lastMapHash [sha256.Size]byte // CMKv2 CP uid_map.csv content hash (change detection)
+	forceWrite  bool              // rewrite even when the generated config is unchanged
 
 	slurmctldActive slurmctldCheck
 
@@ -314,6 +315,16 @@ func (w *Watcher) SetRateLimits(limits map[string]int) {
 	w.triggerReconcile()
 }
 
+// Reload forces one config rewrite even when its content is unchanged, so
+// Vector's --watch-config reload re-reads the credential file.
+func (w *Watcher) Reload() {
+	w.mu.Lock()
+	w.forceWrite = true
+	w.mu.Unlock()
+
+	w.triggerReconcile()
+}
+
 // snapshotCfg returns a copy of the K8s config under the lock, so reconciles
 // observe a consistent view even while the control-plane setters mutate it.
 func (w *Watcher) snapshotCfg() vector.K8sConfig {
@@ -364,31 +375,38 @@ func (w *Watcher) reconcile(ctx context.Context) {
 		return
 	}
 
-	// Skip write if config is unchanged.
-	hash := sha256.Sum256(out)
-
-	w.mu.Lock()
-	unchanged := hash == w.lastHash
-	w.mu.Unlock()
-
 	// CMKv2 CP: refresh the uid->tenant map; if it changed, rewrite the config to fire --watch-config.
+	hash := sha256.Sum256(out)
 	mapChanged := false
 	var newMapHash [sha256.Size]byte
 	if cfg.CMKv2CPEnabled {
 		mapChanged, newMapHash = w.reconcileUIDMap(ctx)
 	}
 
-	if unchanged && !mapChanged {
+	// Consume the forced rewrite before the write. A Reload during the write sets
+	// the flag again and triggers its own reconcile.
+	w.mu.Lock()
+	unchanged := hash == w.lastHash && !mapChanged
+	forceWrite := w.forceWrite
+	w.forceWrite = false
+	w.mu.Unlock()
+
+	if unchanged && !forceWrite {
 		return
 	}
 
 	if err := vector.WriteConfigFile(w.cfg.ConfigPath, out); err != nil {
+		w.mu.Lock()
+		w.forceWrite = forceWrite
+		w.mu.Unlock()
+
 		w.logger.Error("writing vector config failed", "error", err)
+		w.triggerReconcile()
 
 		return
 	}
 
-	// Advance the hashes only after a successful write so a failed write retries next cycle.
+	// Advance the hashes only after a successful write, so a failed write retries.
 	w.mu.Lock()
 	w.lastHash = hash
 	if mapChanged {

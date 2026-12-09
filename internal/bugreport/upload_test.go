@@ -13,6 +13,16 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// stubCredential is a Credential with a fixed token that counts rejections.
+type stubCredential struct {
+	token   string
+	rejects int
+}
+
+func (c *stubCredential) Token() string { return c.token }
+
+func (c *stubCredential) Reject() { c.rejects++ }
+
 // writeReport writes a report file with the given contents and returns its path.
 func writeReport(t *testing.T, name, contents string) string {
 	t.Helper()
@@ -55,7 +65,7 @@ func TestUpload_Success(t *testing.T) {
 	defer srv.Close()
 
 	path := writeReport(t, "bug-report-evt-1.log.gz", "report-bytes")
-	up := NewHTTPUploader(srv.URL, "sekret", "vm-123", "node-a")
+	up := NewHTTPUploader(srv.URL, &stubCredential{token: "sekret"}, "vm-123", "node-a")
 
 	require.NoError(t, up.Upload(context.Background(), path, "evt-1"))
 
@@ -83,7 +93,7 @@ func TestUpload_PermanentStatusIsNotRetryable(t *testing.T) {
 			w.WriteHeader(code)
 		}))
 
-		up := NewHTTPUploader(srv.URL, "t", "vm", "node")
+		up := NewHTTPUploader(srv.URL, &stubCredential{token: "t"}, "vm", "node")
 		err := up.Upload(context.Background(), writeReport(t, "r.gz", "x"), "evt")
 		srv.Close()
 
@@ -101,7 +111,7 @@ func TestUpload_TransientStatusIsRetryable(t *testing.T) {
 			w.WriteHeader(code)
 		}))
 
-		up := NewHTTPUploader(srv.URL, "t", "vm", "node")
+		up := NewHTTPUploader(srv.URL, &stubCredential{token: "t"}, "vm", "node")
 		err := up.Upload(context.Background(), writeReport(t, "r.gz", "x"), "evt")
 		srv.Close()
 
@@ -113,7 +123,7 @@ func TestUpload_TransientStatusIsRetryable(t *testing.T) {
 func TestUpload_MissingFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "absent.gz")
 
-	up := NewHTTPUploader("https://example.com/upload", "t", "vm", "node")
+	up := NewHTTPUploader("https://example.com/upload", &stubCredential{token: "t"}, "vm", "node")
 	err := up.Upload(context.Background(), path, "evt")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "opening report")
@@ -128,7 +138,39 @@ func TestUpload_NoTokenOmitsAuthHeader(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	up := NewHTTPUploader(srv.URL, "", "vm", "node")
+	up := NewHTTPUploader(srv.URL, &stubCredential{}, "vm", "node")
 	require.NoError(t, up.Upload(context.Background(), writeReport(t, "r.gz", "x"), "evt"))
 	assert.False(t, hadAuth)
+}
+
+// A refused token is reported so the caller can swap to the monitoring token.
+func TestUpload_RefusedTokenReportsIt(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+
+	cred := &stubCredential{token: "t"}
+	up := NewHTTPUploader(srv.URL, cred, "vm", "node")
+
+	err := up.Upload(context.Background(), writeReport(t, "r.gz", "x"), "evt")
+	require.Error(t, err)
+	assert.Equal(t, 1, cred.rejects, "a 401 must report the credential as refused")
+}
+
+// A 403 can mean the upload is not allowed for this VM, not that the token is
+// bad. Reject swaps the credential for the whole agent, so a 403 must not
+// reach it.
+func TestUpload_ForbiddenKeepsTheCredential(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer srv.Close()
+
+	cred := &stubCredential{token: "t"}
+	up := NewHTTPUploader(srv.URL, cred, "vm", "node")
+
+	err := up.Upload(context.Background(), writeReport(t, "r.gz", "x"), "evt")
+	require.ErrorIs(t, err, ErrUploadPermanent)
+	assert.Equal(t, 0, cred.rejects, "a 403 must not report the credential as refused")
 }

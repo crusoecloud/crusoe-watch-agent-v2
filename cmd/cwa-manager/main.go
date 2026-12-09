@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/tls"
-	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -18,10 +17,13 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/status"
 
 	"gitlab.com/crusoeenergy/island/managed-platform-services/crusoe-watch-agent-v2/internal/bugreport"
 	"gitlab.com/crusoeenergy/island/managed-platform-services/crusoe-watch-agent-v2/internal/command"
+	"gitlab.com/crusoeenergy/island/managed-platform-services/crusoe-watch-agent-v2/internal/credential"
 	"gitlab.com/crusoeenergy/island/managed-platform-services/crusoe-watch-agent-v2/internal/health"
 	"gitlab.com/crusoeenergy/island/managed-platform-services/crusoe-watch-agent-v2/internal/heartbeat"
 	"gitlab.com/crusoeenergy/island/managed-platform-services/crusoe-watch-agent-v2/internal/identity"
@@ -32,13 +34,9 @@ import (
 	pb "gitlab.com/crusoeenergy/schemas/api/island/v2/observability"
 )
 
-var errMissingMonitoringToken = errors.New("CRUSOE_MONITORING_TOKEN or CRUSOE_AUTH_TOKEN is not set")
-
 const (
 	defaultCoordinatorAddr = "cwa-coordinator.crusoecloud.com:443"
 	coordinatorAddrEnv     = "CWA_COORDINATOR_ADDR" // set by the VM installer outside prod
-	monitoringTokenEnv     = "CRUSOE_MONITORING_TOKEN"
-	authTokenEnv           = "CRUSOE_AUTH_TOKEN" //nolint:gosec // env var name the agent writes at VM create
 	nodeNameEnv            = "NODE_NAME"
 	retryDelay             = 30 * time.Second
 	retryJitter            = 30 * time.Second
@@ -50,14 +48,15 @@ const (
 	rateLimitFile        = ".rate-limit.json"
 	commandStoreDir      = ".commands" // per-execution crash-recovery records
 	secretsDir           = "secrets"
+	credentialFile       = "token"             // K8s only: Vector's directory secret
 	monitoringTokenFile  = ".monitoring-token" // legacy static credential (credentials.cleanup)
 )
 
-// bearerToken sends `authorization: Bearer <CRUSOE_MONITORING_TOKEN>` on every RPC.
-type bearerToken struct{ token string }
+// bearerToken sends `authorization: Bearer <current credential>` on every RPC.
+type bearerToken struct{ token func() string }
 
 func (b bearerToken) GetRequestMetadata(context.Context, ...string) (map[string]string, error) {
-	return map[string]string{"authorization": "Bearer " + b.token}, nil
+	return map[string]string{"authorization": "Bearer " + b.token()}, nil
 }
 
 func (bearerToken) RequireTransportSecurity() bool { return true }
@@ -118,6 +117,18 @@ func runAgent(coordAddr string, vmCfg vector.VMConfig) error {
 
 	deps := buildDeps(ident, vmCfg, stateDir)
 
+	cpMode := getEnvBool("CMKV2_CP_ENABLED", false)
+
+	// The credential must resolve before the code writes the Vector config that
+	// references it. CP cells have no service account and no coordinator.
+	var creds *credential.Refresher
+	if !cpMode {
+		creds, err = newRefresher(ctx, logger, ident.InstallType, deps.VMConfigPath)
+		if err != nil {
+			return err
+		}
+	}
+
 	// On K8s, build the in-cluster client once and share it between the config watcher and the bug-report generator.
 	var k8sRT *k8sRuntime
 	if ident.InstallType == pb.CwaInstallType_CWA_INSTALL_TYPE_KUBERNETES {
@@ -128,33 +139,39 @@ func runAgent(coordAddr string, vmCfg vector.VMConfig) error {
 
 	if configWatcher := startDataPlane(ctx, deps, k8sRT, logger); configWatcher != nil {
 		deps.Watcher = configWatcher
+		// Vector reads the secret file only on a config reload. A manager
+		// restart can refresh the file while Vector holds an older credential,
+		// so reload once here.
+		if creds != nil {
+			creds.SetReload(configWatcher.Reload)
+			configWatcher.Reload()
+		}
+	}
+
+	if creds != nil {
+		go creds.Run(ctx)
 	}
 
 	// CMKv2 CP cell mode runs the data plane only (no coordinator, token, or heartbeat).
-	if getEnvBool("CMKV2_CP_ENABLED", false) {
+	if cpMode {
 		runControlPlaneCell(ctx, ident.InstallType, logger)
 
 		return nil
 	}
 
-	return runCoordinatorAgent(ctx, coordAddr, vmCfg, ident, resolver, deps, k8sRT, logger)
+	return runCoordinatorAgent(ctx, coordAddr, vmCfg, ident, resolver, deps, k8sRT, creds, logger)
 }
 
 // runCoordinatorAgent runs the normal (non-CP) agent: coordinator auth, command loop, heartbeat.
 func runCoordinatorAgent(
 	ctx context.Context, coordAddr string, vmCfg vector.VMConfig,
 	ident *identity.Identity, resolver *identity.Resolver,
-	deps command.Deps, k8sRT *k8sRuntime, logger *slog.Logger,
+	deps command.Deps, k8sRT *k8sRuntime, creds *credential.Refresher, logger *slog.Logger,
 ) error {
-	token := getEnvOrDefault(monitoringTokenEnv, os.Getenv(authTokenEnv))
-	if token == "" {
-		return errMissingMonitoringToken
-	}
-
 	conn, err := grpc.NewClient(
 		coordAddr,
 		grpc.WithTransportCredentials(credentials.NewTLS(&tls.Config{MinVersion: tls.VersionTLS12})),
-		grpc.WithPerRPCCredentials(bearerToken{token: token}),
+		grpc.WithPerRPCCredentials(bearerToken{token: creds.Token}),
 	)
 	if err != nil {
 		return fmt.Errorf("connecting to coordinator: %w", err)
@@ -168,14 +185,14 @@ func runCoordinatorAgent(
 
 	runnerExpected := reportRunnerExpected(ctx, ident.InstallType, vmCfg.GPUType, k8sRT, logger)
 	loop := heartbeat.NewLoop(ident, newHealthCollector(ident, runnerExpected, logger), conn, logger)
-	wireCommands(loop, deps, k8sRT, coordAddr, token, ident, logger)
+	wireCommands(loop, deps, k8sRT, coordAddr, creds, ident, logger)
 
 	// Layer 2: recover commands a hard stop interrupted, before the loop starts.
 	command.RecoverInterrupted(deps.Store, loop, logger)
 
 	startHealthServer(ctx, ident.InstallType, loop, logger)
 
-	heartbeatLoop(ctx, coordAddr, ident, loop, resolver, logger)
+	heartbeatLoop(ctx, coordAddr, ident, loop, resolver, creds, logger)
 	logger.Info("cwa-manager shutdown complete")
 
 	return nil
@@ -185,10 +202,10 @@ func runCoordinatorAgent(
 // cwa-updater client, and the dispatcher.
 func wireCommands(
 	loop *heartbeat.Loop, deps command.Deps, k8sRT *k8sRuntime,
-	coordAddr, token string, ident *identity.Identity, logger *slog.Logger,
+	coordAddr string, creds *credential.Refresher, ident *identity.Identity, logger *slog.Logger,
 ) {
 	uploadURL := "https://" + strings.TrimSuffix(coordAddr, ":443") + "/upload"
-	uploader := bugreport.NewHTTPUploader(uploadURL, token, ident.VMID, os.Getenv(nodeNameEnv))
+	uploader := bugreport.NewHTTPUploader(uploadURL, creds, ident.VMID, os.Getenv(nodeNameEnv))
 
 	// cwa-updater owns the upgrade; cwa-manager hands its own off and reports back.
 	updater := upgrade.NewUnixClient(getEnvOrDefault(upgrade.SocketEnv, upgrade.DefaultSocketPath))
@@ -296,6 +313,36 @@ func buildDeps(ident *identity.Identity, vmCfg vector.VMConfig, stateDir string)
 	}
 }
 
+// newRefresher builds and primes the credential provider. It must run before
+// the Vector config that references the file.
+func newRefresher(
+	ctx context.Context, logger *slog.Logger, installType pb.CwaInstallType, configPath string,
+) (*credential.Refresher, error) {
+	creds, err := credential.New(logger, credentialPath(installType, configPath))
+	if err != nil {
+		return nil, fmt.Errorf("resolving credential: %w", err)
+	}
+
+	if err := creds.Init(ctx); err != nil {
+		return nil, fmt.Errorf("initializing credential: %w", err)
+	}
+
+	logger.Info("credential resolved", "source", creds.Source())
+
+	return creds, nil
+}
+
+// credentialPath returns the file that holds the active credential for Vector.
+// VMs keep the token in the environment, so only K8s writes the file. The file
+// sits beside the Vector config on the crusoe-shared emptyDir.
+func credentialPath(installType pb.CwaInstallType, configPath string) string {
+	if installType != pb.CwaInstallType_CWA_INSTALL_TYPE_KUBERNETES {
+		return ""
+	}
+
+	return filepath.Join(filepath.Dir(configPath), secretsDir, credentialFile)
+}
+
 // startDataPlane writes the VM Vector config at startup, or on K8s launches
 // the watcher (returned for command wiring) that regenerates it continuously.
 func startDataPlane(
@@ -349,6 +396,19 @@ func buildDispatcher(
 	return disp
 }
 
+// credentialRejecter is the part of the credential provider the RPC error path
+// needs.
+type credentialRejecter interface{ Reject() }
+
+// rejectCredential swaps to the monitoring token when the coordinator refuses
+// the current one, so the reconnect uses a credential it accepts.
+func rejectCredential(creds credentialRejecter, err error) {
+	code := status.Code(err)
+	if code == codes.Unauthenticated || code == codes.PermissionDenied {
+		creds.Reject()
+	}
+}
+
 // retryWait returns retryDelay plus a random jitter in [0, retryJitter) so a mass
 // disconnect does not cause the whole fleet to reconnect and heartbeat in lockstep.
 func retryWait() time.Duration {
@@ -366,6 +426,7 @@ func heartbeatLoop(
 	ident *identity.Identity,
 	loop *heartbeat.Loop,
 	resolver *identity.Resolver,
+	creds *credential.Refresher,
 	logger *slog.Logger,
 ) {
 	for ctx.Err() == nil {
@@ -373,6 +434,8 @@ func heartbeatLoop(
 			if ctx.Err() != nil {
 				return
 			}
+
+			rejectCredential(creds, err)
 
 			wait := retryWait()
 			logger.Error("registration failed, retrying", "error", err, "retry_in", wait)
@@ -388,6 +451,8 @@ func heartbeatLoop(
 		logger.Info("starting heartbeat loop", "coordinator", coordAddr)
 
 		if err := loop.Run(ctx); err != nil && ctx.Err() == nil {
+			rejectCredential(creds, err)
+
 			wait := retryWait()
 			logger.Error("heartbeat stream failed, reconnecting", "error", err, "retry_in", wait)
 

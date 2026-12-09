@@ -108,6 +108,8 @@ vector:validate:
     - apt-get update && apt-get install -y --no-install-recommends curl ca-certificates
     - VECTOR_VERSION=$(grep '^vector:' dependencies.yaml | awk '{print $2}' | tr -d '"')
     # Vector from Datadog's apt repo, so apt verifies the package against the keyring.
+    # The repo moved to the COSE signing key on 2026-12-08:
+    # https://vector.dev/deprecations/#package-repository-signing-key
     - install -m 0755 -d /etc/apt/keyrings
     - curl -fsSL -o /etc/apt/keyrings/vector.asc https://install.datadoghq.com/vector/keys/vector-packages.asc
     - echo "deb [signed-by=/etc/apt/keyrings/vector.asc] https://apt.vector.dev/ stable vector-0" > /etc/apt/sources.list.d/vector.list

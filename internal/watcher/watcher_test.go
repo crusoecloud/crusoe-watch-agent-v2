@@ -642,3 +642,74 @@ func newFakeInformer() *fakeInformer {
 func (f *fakeInformer) GetStore() cache.Store {
 	return f.store
 }
+
+// Reload rewrites unchanged config, which is how Vector re-reads the credential file.
+func TestWatcher_ReloadRewritesUnchanged(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "vector.yaml")
+
+	client := fake.NewSimpleClientset(testNode())
+	k8sCfg := testK8sCfg()
+	k8sCfg.NodeLabels = vector.NodeLabels{VMID: "vm-1", Hostname: "test-node"}
+
+	w := New(Config{
+		NodeName:   "test-node",
+		ConfigPath: configPath,
+		K8sCfg:     k8sCfg,
+		Logger:     testLogger(),
+	}, client)
+
+	w.podInformer = newFakeInformer()
+	w.cmInformer = newFakeInformer()
+
+	require.NoError(t, w.writeBaseConfig())
+	w.reconcile(context.Background())
+
+	info1, err := os.Stat(configPath)
+	require.NoError(t, err)
+
+	w.Reload()
+	w.reconcile(context.Background())
+
+	info2, err := os.Stat(configPath)
+	require.NoError(t, err)
+	// The write renames a fresh temp file over the config, so an unchanged
+	// rewrite is a new inode. Comparing inodes avoids mtime granularity.
+	assert.False(t, os.SameFile(info1, info2), "Reload must rewrite unchanged config")
+}
+
+// A failed write keeps the forced rewrite pending, so the next reconcile
+// retries and Vector still re-reads the rotated credential.
+func TestWatcher_ReloadSurvivesFailedWrite(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "vector.yaml")
+
+	w := New(Config{
+		NodeName:   "test-node",
+		ConfigPath: configPath,
+		K8sCfg:     testK8sCfg(),
+		Logger:     testLogger(),
+	}, fake.NewSimpleClientset(testNode()))
+
+	w.podInformer = newFakeInformer()
+	w.cmInformer = newFakeInformer()
+
+	require.NoError(t, w.writeBaseConfig())
+	w.reconcile(context.Background())
+
+	// A directory at the config path makes the atomic rename fail.
+	require.NoError(t, os.Remove(configPath))
+	require.NoError(t, os.Mkdir(configPath, 0o750))
+
+	w.Reload()
+	w.reconcile(context.Background()) // write fails; the rewrite must stay pending
+
+	require.NoError(t, os.Remove(configPath))
+	w.reconcile(context.Background()) // no new Reload: the pending rewrite retries
+
+	// The config file is gone, so only a retried write can recreate it. An
+	// inode comparison is not reliable here: the filesystem can reuse the
+	// inode of the file removed above.
+	_, err := os.Stat(configPath)
+	require.NoError(t, err, "a failed write must retry on the next reconcile")
+}

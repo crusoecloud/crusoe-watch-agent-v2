@@ -39,19 +39,25 @@ func permanentStatus(code int) bool {
 // HTTPUploader POSTs a report archive as multipart/form-data to cwa-coordinator's /upload endpoint.
 type HTTPUploader struct {
 	endpoint string
-	token    string
+	cred     Credential
 	vmID     string
 	nodeName string
 	client   *http.Client
 }
 
-// NewHTTPUploader creates an HTTPUploader targeting endpoint, authenticating with
-// token, and tagging uploads with vmID/nodeName. Request lifetime is bounded by the
-// context passed to Upload, so the client itself sets no timeout.
-func NewHTTPUploader(endpoint, token, vmID, nodeName string) *HTTPUploader {
+// Credential supplies the bearer token for an upload and reports a refused one.
+type Credential interface {
+	Token() string
+	Reject()
+}
+
+// NewHTTPUploader creates an HTTPUploader for endpoint. Each upload sends the
+// credential the Credential returns and carries vmID and nodeName. The context
+// passed to Upload bounds the request, so the client sets no timeout.
+func NewHTTPUploader(endpoint string, cred Credential, vmID, nodeName string) *HTTPUploader {
 	return &HTTPUploader{
 		endpoint: endpoint,
-		token:    token,
+		cred:     cred,
 		vmID:     vmID,
 		nodeName: nodeName,
 		client:   &http.Client{},
@@ -71,8 +77,9 @@ func (u *HTTPUploader) Upload(ctx context.Context, path, eventID string) error {
 	}
 
 	req.Header.Set("Content-Type", formType)
-	if u.token != "" {
-		req.Header.Set("Authorization", "Bearer "+u.token)
+
+	if token := u.cred.Token(); token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
 	}
 
 	resp, err := u.client.Do(req)
@@ -81,6 +88,13 @@ func (u *HTTPUploader) Upload(ctx context.Context, path, eventID string) error {
 	}
 
 	defer func() { _ = resp.Body.Close() }()
+
+	// Only 401 means the token is bad. A 403 on this endpoint is an upload
+	// policy denial, and Reject swaps the credential of the shared Refresher, so
+	// a policy denial must not reach it.
+	if resp.StatusCode == http.StatusUnauthorized {
+		u.cred.Reject()
+	}
 
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		if permanentStatus(resp.StatusCode) {

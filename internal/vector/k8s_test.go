@@ -942,3 +942,29 @@ func TestBuildNodeMetricsTransformVRLQuotesLabels(t *testing.T) {
 	// The agent's own placeholders still interpolate.
 	assert.Contains(t, vrl, `.tags.vm_id = "${VM_ID}"`)
 }
+
+// K8s sinks authenticate with the file-backed credential, never a literal or an
+// environment variable.
+func TestK8sCredentialIsAFileSecret(t *testing.T) {
+	cfg := buildAndParse(t, nil, nil, testK8sConfig())
+
+	secret := cfg["secret"].(map[string]any)
+	backend := secret[credentialBackend].(map[string]any)
+	assert.Equal(t, "directory", backend["type"])
+	assert.Equal(t, credentialSecretsPath, backend["path"])
+	assert.Equal(t, true, backend["remove_trailing_whitespace"])
+
+	sinks := getSinks(cfg)
+	assert.Equal(t, credentialRef, sinks["crusoe_ingest"].(map[string]any)["auth"].(map[string]any)["token"])
+	assert.Equal(t, credentialRef,
+		sinks["cms_gateway_node_metrics"].(map[string]any)["auth"].(map[string]any)["token"])
+}
+
+// A CP cell has no service account, so it gets no credential backend.
+func TestK8sCPCellHasNoCredentialSecret(t *testing.T) {
+	cfg := testK8sConfig()
+	cfg.CMKv2CPEnabled = true
+
+	parsed := buildAndParse(t, nil, nil, cfg)
+	assert.NotContains(t, parsed, "secret")
+}

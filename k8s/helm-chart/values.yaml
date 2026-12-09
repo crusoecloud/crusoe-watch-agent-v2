@@ -19,8 +19,13 @@ coordinatorAddress: "cwa-coordinator.crusoecloud.com:443"
 cmlEndpoint: ""
 
 # Pre-existing secret containing CRUSOE_CLUSTER_ID, CRUSOE_PROJECT_ID,
-# and Crusoe API credentials (CRUSOE_ACCESS_KEY, CRUSOE_ACCESS_KEY_SECRET).
-# Loaded via envFrom into the Vector and token-creation Job containers.
+# the Crusoe API credentials (CRUSOE_ACCESS_KEY, CRUSOE_ACCESS_KEY_SECRET), and
+# on CMKv2 the four service account keys (CRUSOE_CLIENT_ID, CRUSOE_CLIENT_SECRET,
+# CRUSOE_TOKEN_URL, CRUSOE_AUDIENCE). Loaded via envFrom into the Vector,
+# cwa-manager, and token-creation Job containers.
+# All four service account keys mint a short-lived token that cwa-manager
+# refreshes; anything less uses the monitoring token. A failed mint, or a token
+# the coordinator refuses, falls back to the monitoring token.
 existingSecret: crusoe-secrets
 
 # Token-creation Job — uses Crusoe CLI to create a monitoring token
