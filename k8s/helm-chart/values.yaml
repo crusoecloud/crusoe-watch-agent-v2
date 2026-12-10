@@ -58,29 +58,23 @@ cwaUpdater:
   host: ""
   port: 8786
 
-# Resource requests/limits.
+# Resource requests/limits. No limits by default for now, set per cluster if needed.
 resources:
   vector:
     requests:
       cpu: 100m
-      memory: 128Mi
-    limits:
-      cpu: 500m
       memory: 512Mi
+    limits: {}
   cwaManager:
     requests:
       cpu: 50m
       memory: 64Mi
-    limits:
-      cpu: 200m
-      memory: 256Mi
+    limits: {}
   cme:
     requests:
       cpu: 50m
       memory: 64Mi
-    limits:
-      cpu: 200m
-      memory: 256Mi
+    limits: {}
 
 # Exporter toggles — override cwa-manager defaults via env vars.
 dcgm:
@@ -181,9 +175,7 @@ reportRunner:
     requests:
       cpu: 50m
       memory: 128Mi
-    limits:
-      cpu: "1"
-      memory: 2Gi
+    limits: {}
 
 # Covers crusoe-metrics-exporter and report-runner; see
 # templates/networkpolicy.yaml.
