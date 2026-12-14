@@ -23,6 +23,11 @@ spec:
     matchLabels:
       app.kubernetes.io/name: crusoe-metrics-exporter
       app.kubernetes.io/instance: {{ .Release.Name }}
+  # Same batch size as the agent DaemonSet. 
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 10%
   template:
     metadata:
       labels:
