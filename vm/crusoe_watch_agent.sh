@@ -68,6 +68,10 @@ CA_CERTIFICATES_CONF="/etc/ca-certificates.conf"
 # of being trusted. Published at docs.docker.com/engine/install/ubuntu.
 DOCKER_APT_KEY_FPR="9DC858229FC7DD38854AE2D88D81803C0EBFCD88"
 
+# Vector's apt signing key, pinned the same way. Published by setup.vector.dev.
+VECTOR_APT_KEY_URL="https://install.datadoghq.com/vector/keys/vector-packages.asc"
+VECTOR_APT_KEY_FPR="FBC83025C7F26E39DBCCDCD9ED518768DAA61968"
+
 DCGM_EXPORTER_PORT=9400
 AMD_EXPORTER_PORT=5000
 CME_PORT=9500
@@ -443,7 +447,8 @@ ensure_gpg() {
     fi
 }
 
-# Confirms the armored key at $1 is the key we expect ($2, a 40-char fingerprint).
+# Confirms the armored key at $1 is the key we expect ($2, a 40-char fingerprint)
+# and no other: signed-by trusts every primary key in the file.
 verify_apt_key() {
     local keyfile="$1" expected="$2" name="$3"
 
@@ -455,6 +460,12 @@ verify_apt_key() {
     (( rc == 0 )) \
         || error_exit "Could not read the ${name} apt signing key (gpg exit ${rc}): ${listing}"
 
+    local primaries
+    primaries=$(printf '%s\n' "$listing" | awk -F: '$1 == "pub"' | wc -l)
+    (( primaries == 1 )) \
+        || error_exit "${name} apt signing key file holds ${primaries} primary keys, expected 1. Refusing to continue."
+
+    # The first fpr record follows the pub record, so it is the primary key's.
     local got
     got=$(printf '%s\n' "$listing" | awk -F: '$1 == "fpr" { print $10; exit }')
     [[ "$got" == "$expected" ]] \
@@ -525,14 +536,25 @@ install_vector_native() {
 
     # Vector ships from Datadog's apt repo. setup.vector.dev adds the same repo,
     # but only by running its own unverified body as root.
+    # Verify before the key reaches the keyring path: on an upgrade, vector.list
+    # from the earlier install already trusts whatever is at that path.
     install -m 0755 -d /etc/apt/keyrings
-    wget --https-only --tries=3 --timeout=30 -qO /etc/apt/keyrings/vector.asc \
-        https://keys.datadoghq.com/DATADOG_APT_KEY_CURRENT.public \
-        || error_exit "Failed to download the Vector apt signing key."
+    local vector_key_tmp
+    vector_key_tmp=$(mktemp)
+    wget --https-only --tries=3 --timeout=30 -qO "$vector_key_tmp" \
+        "$VECTOR_APT_KEY_URL" \
+        || { rm -f "$vector_key_tmp"; error_exit "Failed to download the Vector apt signing key."; }
+    verify_apt_key "$vector_key_tmp" "$VECTOR_APT_KEY_FPR" "Vector"
+    install -m 0644 "$vector_key_tmp" /etc/apt/keyrings/vector.asc
+    rm -f "$vector_key_tmp"
     echo "deb [signed-by=/etc/apt/keyrings/vector.asc] https://apt.vector.dev/ stable vector-0" \
         > /etc/apt/sources.list.d/vector.list
 
-    apt-get update -qq || error_exit "Failed to update package lists after adding the Vector repo."
+    # A source apt cannot verify fails every later apt-get update on the host, so remove it before giving up.
+    apt-get update -qq || {
+        rm -f /etc/apt/sources.list.d/vector.list
+        error_exit "Failed to update package lists after adding the Vector repo."
+    }
     apt-get install -y "vector=${VECTOR_VERSION}-1" || error_exit "Failed to install Vector ${VECTOR_VERSION}-1."
     systemctl disable --now vector.service 2>/dev/null || true
 }
