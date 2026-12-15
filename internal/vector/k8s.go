@@ -637,6 +637,7 @@ func applyCustomMetricsPod(
 	sink["inputs"] = []string{transformName}
 	if pod.AppID != "" {
 		sink["endpoint"] = cfg.customEndpoint() + "/" + pod.AppID
+		ensureMap(ensureMap(sink, "request"), "headers")[sourceIDHeader] = cmkAppSourceID(pod.AppID)
 	}
 	sinks[sinkName] = sink
 }
@@ -796,6 +797,7 @@ func buildLogsSink(cfg K8sConfig) map[string]any {
 		token:  credentialRef,
 		headers: map[string]any{
 			"X-Crusoe-Vm-Id": "${VM_ID:-unknown}",
+			sourceIDHeader:   cmkNodeSourceID(),
 			"User-Agent":     "CrusoeWatchAgent/CMK-${AGENT_VERSION}",
 		},
 		tls: tlsConfig(cfg.Proxy.Enabled),
@@ -822,6 +824,7 @@ func buildPromRemoteWriteSink(endpoint, tenantID string, proxy ProxyConfig) map[
 		"request": map[string]any{
 			"headers": map[string]any{
 				"X-Crusoe-Vm-Id": "${VM_ID:-unknown}",
+				sourceIDHeader:   cmkNodeSourceID(),
 				"User-Agent":     "CrusoeWatchAgent/CMK-${AGENT_VERSION}",
 			},
 			"concurrency":  "adaptive",
@@ -842,9 +845,14 @@ func buildPromRemoteWriteSink(endpoint, tenantID string, proxy ProxyConfig) map[
 // K8s-only helpers
 // ---------------------------------------------------------------------------
 
+// copyMap deep-copies nested map[string]any values so per-sink overrides (e.g. a per-pod
+// header) can't leak into the shared template or sibling sinks. Other values are shared.
 func copyMap(src map[string]any) map[string]any {
 	dst := make(map[string]any, len(src))
 	for key, val := range src {
+		if nested, ok := val.(map[string]any); ok {
+			val = copyMap(nested)
+		}
 		dst[key] = val
 	}
 

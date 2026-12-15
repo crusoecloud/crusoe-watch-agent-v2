@@ -258,11 +258,15 @@ func applyCMKv2DLQ(sources, transforms, sinks map[string]any) {
 // buildCMLSink is the cross-tenant CP log sink to CML internal-ingest (dedicated CP writer token).
 func buildCMLSink(cfg K8sConfig) map[string]any {
 	opts := httpLogSinkOpts{
-		inputs:  []string{cmkv2ReadyTransform, cmkv2ReadyOperationalTransform, cmkv2DLQRestoreTransform},
-		uri:     cfg.cmlEndpoint(),
-		token:   "${CMKV2_CP_LOG_TOKEN}",
-		headers: map[string]any{"X-Crusoe-CISv2-Cluster": "${CRUSOE_CELL:-unknown}"},
-		tls:     tlsConfig(cfg.Proxy.Enabled),
+		inputs: []string{cmkv2ReadyTransform, cmkv2ReadyOperationalTransform, cmkv2DLQRestoreTransform},
+		uri:    cfg.cmlEndpoint(),
+		token:  "${CMKV2_CP_LOG_TOKEN}",
+		headers: map[string]any{
+			"X-Crusoe-CISv2-Cluster": "${CRUSOE_CELL:-unknown}",
+			sourceIDHeader:           cmkv2CPSourceID(),
+			"User-Agent":             "CrusoeWatchAgent/CMKv2-CP-${AGENT_VERSION}",
+		},
+		tls: tlsConfig(cfg.Proxy.Enabled),
 		// Disk buffer so CP logs (incl. audit) survive a CML outage instead of dropping.
 		buffer: diskBufferConfig(),
 	}

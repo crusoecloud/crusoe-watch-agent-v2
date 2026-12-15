@@ -4,6 +4,9 @@ namespace: crusoe-system
 global:
   # global.registry -- Image registry URL, e.g. a ghcr.io pull-through cache. Empty uses ghcr.io.
   registry: ""
+  # global.cluster -- Cell name stamped on the CMKv2 CP log sink headers (cell deployment only).
+  # Empty sends "unknown".
+  cluster: ""
 
 # Image pull secrets for private registries.
 imagePullSecrets: []

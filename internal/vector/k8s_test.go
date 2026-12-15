@@ -477,7 +477,10 @@ func TestK8sLogsSinkUserAgent(t *testing.T) {
 	sink := sinks["crusoe_ingest"].(map[string]any)
 	headers := sink["request"].(map[string]any)["headers"].(map[string]any)
 	assert.Equal(t, "CrusoeWatchAgent/CMK-${AGENT_VERSION}", headers["User-Agent"])
+	assert.Equal(t, cmkNodeSourceIDWant, headers["X-Crusoe-Source-Id"])
 }
+
+const cmkNodeSourceIDWant = "cms:cwa-v2:cmk/${CRUSOE_CLUSTER_ID:-unknown}:node/${VM_ID:-unknown}"
 
 func TestK8sMetricsSinkHeaders(t *testing.T) {
 	cfg := buildAndParse(t, nil, nil, testK8sConfig())
@@ -486,7 +489,50 @@ func TestK8sMetricsSinkHeaders(t *testing.T) {
 	sink := sinks["cms_gateway_node_metrics"].(map[string]any)
 	headers := sink["request"].(map[string]any)["headers"].(map[string]any)
 	assert.Equal(t, "${VM_ID:-unknown}", headers["X-Crusoe-Vm-Id"])
+	assert.Equal(t, cmkNodeSourceIDWant, headers["X-Crusoe-Source-Id"])
 	assert.Equal(t, "CrusoeWatchAgent/CMK-${AGENT_VERSION}", headers["User-Agent"])
+}
+
+// Every remote-write sink carries the node source id unless it belongs to a managed app pod.
+func TestK8sAllMetricsSinksSendSourceID(t *testing.T) {
+	cfg := buildAndParse(t, nil, nil, testK8sConfig())
+
+	checked := 0
+	for name, raw := range getSinks(cfg) {
+		sink := raw.(map[string]any)
+		if sink["type"] != "prometheus_remote_write" {
+			continue
+		}
+		headers := sink["request"].(map[string]any)["headers"].(map[string]any)
+		assert.Equal(t, cmkNodeSourceIDWant, headers["X-Crusoe-Source-Id"], "sink %s", name)
+		checked++
+	}
+	assert.Positive(t, checked)
+}
+
+// A crusoe.ai/app_id pod sends as an app; other pods keep the node source id. The app pod is
+// listed first so a shallow-copied sink template would leak its header into the second sink.
+func TestApplyCustomMetricsManagedPodSendsAppSourceID(t *testing.T) {
+	pods := []ClassifiedPod{
+		{Name: "managed-1", IP: "10.2.0.1", Type: PodTypeCustom, Port: 9100, Path: "/metrics", AppID: "demo_abc123"},
+		{Name: "svc-x-1", IP: "10.2.0.2", Type: PodTypeCustom, Port: 9100, Path: "/metrics"},
+	}
+	cfg := buildAndParse(t, pods, nil, testK8sConfig())
+	sinks := getSinks(cfg)
+
+	headersOf := func(name string) map[string]any {
+		return sinks[name].(map[string]any)["request"].(map[string]any)["headers"].(map[string]any)
+	}
+	assert.Equal(t, "cms:cwa-v2:app/demo_abc123:cmk/${CRUSOE_CLUSTER_ID:-unknown}",
+		headersOf("managed_1_sink")["X-Crusoe-Source-Id"])
+	assert.Equal(t, cmkNodeSourceIDWant, headersOf("svc_x_1_sink")["X-Crusoe-Source-Id"])
+}
+
+func TestCopyMapIsDeep(t *testing.T) {
+	src := map[string]any{"request": map[string]any{"headers": map[string]any{"a": "1"}}}
+	dst := copyMap(src)
+	dst["request"].(map[string]any)["headers"].(map[string]any)["a"] = "2"
+	assert.Equal(t, "1", src["request"].(map[string]any)["headers"].(map[string]any)["a"])
 }
 
 func TestApplyOperatorLogs(t *testing.T) {

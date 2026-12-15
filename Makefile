@@ -105,7 +105,7 @@ vector-test: vector-validate
 	@sed 's#/etc/vector/uid_map.csv#$(CURDIR)/internal/vector/testdata/cmkv2_uid_map.csv#' \
 	    ${BUILDDIR}/vector-configs/k8s-cmkv2cp.yaml > ${BUILDDIR}/vector-configs/k8s-cmkv2cp-test.yaml
 	@echo "Testing k8s-cmkv2cp"
-	@CMKV2_CP_LOG_TOKEN=test-token vector test \
+	@AGENT_VERSION=dev CMKV2_CP_LOG_TOKEN=test-token vector test \
 	    ${BUILDDIR}/vector-configs/k8s-cmkv2cp-test.yaml internal/vector/testdata/cmkv2_cp_vector_test.yaml
 
 .PHONY: clean

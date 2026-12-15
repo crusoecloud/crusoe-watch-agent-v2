@@ -237,6 +237,7 @@ func logsSink() map[string]any {
 		"request": map[string]any{
 			"headers": map[string]any{
 				"X-Crusoe-Vm-Id": "${VM_ID}",
+				sourceIDHeader:   vmSourceID(),
 				"User-Agent":     "CrusoeWatchAgent/VM-${AGENT_VERSION}",
 			},
 			"timeout_secs": requestTimeoutSecs,
@@ -262,6 +263,7 @@ func metricsRemoteWriteSink(inputs []string) map[string]any {
 		"request": map[string]any{
 			"headers": map[string]any{
 				"X-Crusoe-Vm-Id": "${VM_ID}",
+				sourceIDHeader:   vmSourceID(),
 				"User-Agent":     "CrusoeWatchAgent/VM-${AGENT_VERSION}",
 			},
 			"concurrency":  "adaptive",

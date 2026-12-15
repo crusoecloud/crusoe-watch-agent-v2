@@ -457,6 +457,7 @@ func TestGenerateVM_LogsSinkUserAgent(t *testing.T) {
 	logs := sk["crusoe_ingest"].(map[string]any)
 	headers := logs["request"].(map[string]any)["headers"].(map[string]any)
 	assert.Equal(t, "CrusoeWatchAgent/VM-${AGENT_VERSION}", headers["User-Agent"])
+	assert.Equal(t, "cms:cwa-v2:vm/${VM_ID:-unknown}", headers["X-Crusoe-Source-Id"])
 }
 
 func TestGenerateVM_MetricsSinkHeaders(t *testing.T) {
@@ -466,7 +467,17 @@ func TestGenerateVM_MetricsSinkHeaders(t *testing.T) {
 	metrics := sk["cms_gateway"].(map[string]any)
 	headers := metrics["request"].(map[string]any)["headers"].(map[string]any)
 	assert.Equal(t, "${VM_ID}", headers["X-Crusoe-Vm-Id"])
+	assert.Equal(t, "cms:cwa-v2:vm/${VM_ID:-unknown}", headers["X-Crusoe-Source-Id"])
 	assert.Equal(t, "CrusoeWatchAgent/VM-${AGENT_VERSION}", headers["User-Agent"])
+}
+
+func TestGenerateVM_CMESinkSourceID(t *testing.T) {
+	cfg := parsedVM(t, VMConfig{GPUType: GPUNone, EnableCME: true})
+	sk := sinks(cfg)
+
+	cme := sk["cms_gateway_cme"].(map[string]any)
+	headers := cme["request"].(map[string]any)["headers"].(map[string]any)
+	assert.Equal(t, "cms:cwa-v2:vm/${VM_ID:-unknown}", headers["X-Crusoe-Source-Id"])
 }
 
 func TestGenerateVM_HostMetricsCollectors(t *testing.T) {

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // configDirPerm is the mode for created Vector config directories.
@@ -63,6 +64,52 @@ const (
 	diskBufferMaxSize     = 268435488 // 256 MiB
 	rateLimitDurationSecs = 60        // window: rate_limit_num is requests per minute
 )
+
+// X-Crusoe-Source-Id identifies which agent sent a request to ingress.
+const (
+	sourceIDHeader = "X-Crusoe-Source-Id"
+	sourceIDPrefix = "cms:cwa-v2"
+)
+
+// Source-id values: Vector env-var placeholders, resolved by Vector per node. Each defaults to
+// "unknown", which Vector also substitutes for an empty variable, so a part the agent has but
+// can't read keeps its place in the id instead of disappearing.
+const (
+	srcVMID      = "${VM_ID:-unknown}"
+	srcClusterID = "${CRUSOE_CLUSTER_ID:-unknown}"
+	srcCell      = "${CRUSOE_CELL:-unknown}"
+)
+
+// idPart is one <kind>/<value> segment of a source id, e.g. {"cmk", "<cluster-id>"}.
+type idPart struct{ kind, value string }
+
+// sourceID joins parts in order onto sourceIDPrefix.
+func sourceID(parts ...idPart) string {
+	segs := make([]string, len(parts))
+	for i, p := range parts {
+		segs[i] = p.kind + "/" + p.value
+	}
+
+	return sourceIDPrefix + ":" + strings.Join(segs, ":")
+}
+
+// vmSourceID is the source id for the VM agent.
+func vmSourceID() string { return sourceID(idPart{"vm", srcVMID}) }
+
+// cmkNodeSourceID is the source id for the CMK node agent.
+func cmkNodeSourceID() string {
+	return sourceID(idPart{"cmk", srcClusterID}, idPart{"node", srcVMID})
+}
+
+// cmkv2CPSourceID is the source id for the CMKv2 control-plane agent.
+func cmkv2CPSourceID() string {
+	return sourceID(idPart{"cmk-v2-cp", srcCell})
+}
+
+// cmkAppSourceID is the source id for a managed custom-metrics pod (crusoe.ai/app_id).
+func cmkAppSourceID(appID string) string {
+	return sourceID(idPart{"app", appID}, idPart{"cmk", srcClusterID})
+}
 
 // ---------------------------------------------------------------------------
 // Base config

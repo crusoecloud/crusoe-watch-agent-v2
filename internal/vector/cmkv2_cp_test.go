@@ -209,6 +209,17 @@ func TestCMKv2CP_PipelineWiredEndToEnd(t *testing.T) {
 	assert.Contains(t, tables, "uid_map")
 }
 
+// TestCMKv2CP_CMLSinkSendsIdentityHeaders: the CP sink identifies the cell agent to CML ingress.
+func TestCMKv2CP_CMLSinkSendsIdentityHeaders(t *testing.T) {
+	cfg := renderCP(t, cpTestConfig())
+
+	sink := getSinks(cfg)["cmkv2_cml"].(map[string]any)
+	headers := sink["request"].(map[string]any)["headers"].(map[string]any)
+	assert.Equal(t, "cms:cwa-v2:cmk-v2-cp/${CRUSOE_CELL:-unknown}", headers["X-Crusoe-Source-Id"])
+	assert.Equal(t, "${CRUSOE_CELL:-unknown}", headers["X-Crusoe-CISv2-Cluster"])
+	assert.Equal(t, "CrusoeWatchAgent/CMKv2-CP-${AGENT_VERSION}", headers["User-Agent"])
+}
+
 // TestCMKv2CP_DLQBoundedAndReplayed: unattributable records go to a non-blocking local DLQ under
 // vector.CPDLQPendingDir and are read back from vector.CPDLQReplayDir for re-attribution.
 func TestCMKv2CP_DLQBoundedAndReplayed(t *testing.T) {

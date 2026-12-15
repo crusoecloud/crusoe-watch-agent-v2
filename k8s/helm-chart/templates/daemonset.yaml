@@ -78,7 +78,7 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.cmkv2Cp.logTokenSecret | quote }}
                   key: {{ .Values.cmkv2Cp.logTokenKey | quote }}
-            # Cell identifier stamped on the CML sink header (app-generator injects global.cluster per cell).
+            # Cell identifier stamped on the CML sink headers (app-generator injects global.cluster per cell).
             - name: CRUSOE_CELL
               value: {{ .Values.global.cluster | default "unknown" | quote }}
             {{- end }}
