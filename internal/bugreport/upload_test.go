@@ -2,6 +2,8 @@ package bugreport
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -65,7 +67,7 @@ func TestUpload_Success(t *testing.T) {
 	defer srv.Close()
 
 	path := writeReport(t, "bug-report-evt-1.log.gz", "report-bytes")
-	up := NewHTTPUploader(srv.URL, &stubCredential{token: "sekret"}, "vm-123", "node-a")
+	up := NewHTTPUploader(srv.URL, "", &stubCredential{token: "sekret"}, "vm-123", "node-a")
 
 	require.NoError(t, up.Upload(context.Background(), path, "evt-1"))
 
@@ -93,7 +95,7 @@ func TestUpload_PermanentStatusIsNotRetryable(t *testing.T) {
 			w.WriteHeader(code)
 		}))
 
-		up := NewHTTPUploader(srv.URL, &stubCredential{token: "t"}, "vm", "node")
+		up := NewHTTPUploader(srv.URL, "", &stubCredential{token: "t"}, "vm", "node")
 		err := up.Upload(context.Background(), writeReport(t, "r.gz", "x"), "evt")
 		srv.Close()
 
@@ -111,7 +113,7 @@ func TestUpload_TransientStatusIsRetryable(t *testing.T) {
 			w.WriteHeader(code)
 		}))
 
-		up := NewHTTPUploader(srv.URL, &stubCredential{token: "t"}, "vm", "node")
+		up := NewHTTPUploader(srv.URL, "", &stubCredential{token: "t"}, "vm", "node")
 		err := up.Upload(context.Background(), writeReport(t, "r.gz", "x"), "evt")
 		srv.Close()
 
@@ -123,10 +125,43 @@ func TestUpload_TransientStatusIsRetryable(t *testing.T) {
 func TestUpload_MissingFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "absent.gz")
 
-	up := NewHTTPUploader("https://example.com/upload", &stubCredential{token: "t"}, "vm", "node")
+	up := NewHTTPUploader("https://example.com/upload", "", &stubCredential{token: "t"}, "vm", "node")
 	err := up.Upload(context.Background(), path, "evt")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "opening report")
+}
+
+// With a dial address the connection goes there, while the TLS server name and
+// the Host header still come from the endpoint URL.
+func TestUpload_DialAddress(t *testing.T) {
+	var gotHost, gotServerName string
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotHost = r.Host
+		gotServerName = r.TLS.ServerName
+
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	// The test server's certificate covers example.com, which resolves nowhere near it.
+	up := NewHTTPUploader("https://example.com/upload", srv.Listener.Addr().String(),
+		&stubCredential{token: "t"}, "vm", "node")
+
+	transport, ok := up.client.Transport.(*http.Transport)
+	require.True(t, ok)
+
+	roots := x509.NewCertPool()
+	roots.AddCert(srv.Certificate())
+	transport.TLSClientConfig = &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
+
+	require.NoError(t, up.Upload(context.Background(), writeReport(t, "r.gz", "x"), "evt"))
+	assert.Equal(t, "example.com", gotHost)
+	assert.Equal(t, "example.com", gotServerName)
+}
+
+func TestNewClient_NoDialAddressKeepsTheDefaultClient(t *testing.T) {
+	assert.Nil(t, newClient("").Transport)
 }
 
 func TestUpload_NoTokenOmitsAuthHeader(t *testing.T) {
@@ -138,7 +173,7 @@ func TestUpload_NoTokenOmitsAuthHeader(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	up := NewHTTPUploader(srv.URL, &stubCredential{}, "vm", "node")
+	up := NewHTTPUploader(srv.URL, "", &stubCredential{}, "vm", "node")
 	require.NoError(t, up.Upload(context.Background(), writeReport(t, "r.gz", "x"), "evt"))
 	assert.False(t, hadAuth)
 }
@@ -151,7 +186,7 @@ func TestUpload_RefusedTokenReportsIt(t *testing.T) {
 	defer srv.Close()
 
 	cred := &stubCredential{token: "t"}
-	up := NewHTTPUploader(srv.URL, cred, "vm", "node")
+	up := NewHTTPUploader(srv.URL, "", cred, "vm", "node")
 
 	err := up.Upload(context.Background(), writeReport(t, "r.gz", "x"), "evt")
 	require.Error(t, err)
@@ -168,7 +203,7 @@ func TestUpload_ForbiddenKeepsTheCredential(t *testing.T) {
 	defer srv.Close()
 
 	cred := &stubCredential{token: "t"}
-	up := NewHTTPUploader(srv.URL, cred, "vm", "node")
+	up := NewHTTPUploader(srv.URL, "", cred, "vm", "node")
 
 	err := up.Upload(context.Background(), writeReport(t, "r.gz", "x"), "evt")
 	require.ErrorIs(t, err, ErrUploadPermanent)

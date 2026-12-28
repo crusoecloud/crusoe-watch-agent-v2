@@ -146,6 +146,10 @@ spec:
           args:
             - -coordinator
             - {{ .Values.coordinatorAddress | quote }}
+            {{- with .Values.coordinatorDialAddress }}
+            - -coordinator-dial
+            - {{ . | quote }}
+            {{- end }}
           ports:
             - name: health
               containerPort: {{ .Values.cwaManager.healthPort }}

@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/textproto"
 	"os"
@@ -51,17 +52,39 @@ type Credential interface {
 	Reject()
 }
 
-// NewHTTPUploader creates an HTTPUploader for endpoint. Each upload sends the
-// credential the Credential returns and carries vmID and nodeName. The context
-// passed to Upload bounds the request, so the client sets no timeout.
-func NewHTTPUploader(endpoint string, cred Credential, vmID, nodeName string) *HTTPUploader {
+// NewHTTPUploader creates an HTTPUploader for endpoint. A non-empty dialAddr is
+// the host:port every connection is opened to. Each upload sends the credential
+// the Credential returns and carries vmID and nodeName. The context passed to
+// Upload bounds the request, so the client sets no timeout.
+func NewHTTPUploader(endpoint, dialAddr string, cred Credential, vmID, nodeName string) *HTTPUploader {
 	return &HTTPUploader{
 		endpoint: endpoint,
 		cred:     cred,
 		vmID:     vmID,
 		nodeName: nodeName,
-		client:   &http.Client{},
+		client:   newClient(dialAddr),
 	}
+}
+
+// newClient returns the upload HTTP client. A non-empty dialAddr is where every
+// connection is opened; the request URL still sets the TLS server name and Host.
+func newClient(dialAddr string) *http.Client {
+	if dialAddr == "" {
+		return &http.Client{}
+	}
+
+	transport := &http.Transport{}
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		transport = base.Clone()
+	}
+
+	transport.Proxy = nil
+	dialer := &net.Dialer{}
+	transport.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return dialer.DialContext(ctx, network, dialAddr)
+	}
+
+	return &http.Client{Transport: transport}
 }
 
 // Upload POSTs the archive at path to the coordinator as multipart/form-data, tagged with eventID.

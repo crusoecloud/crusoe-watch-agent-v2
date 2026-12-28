@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math/big"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -37,6 +38,8 @@ import (
 const (
 	defaultCoordinatorAddr = "cwa-coordinator.crusoecloud.com:443"
 	coordinatorAddrEnv     = "CWA_COORDINATOR_ADDR" // set by the VM installer outside prod
+	coordinatorDialAddrEnv = "CWA_COORDINATOR_DIAL_ADDR"
+	defaultCoordinatorPort = "443"
 	nodeNameEnv            = "NODE_NAME"
 	retryDelay             = 30 * time.Second
 	retryJitter            = 30 * time.Second
@@ -71,6 +74,8 @@ func main() {
 func run() error {
 	coordAddr := flag.String("coordinator", getEnvOrDefault(coordinatorAddrEnv, defaultCoordinatorAddr),
 		"cwa-coordinator gRPC address")
+	coordDialAddr := flag.String("coordinator-dial", os.Getenv(coordinatorDialAddrEnv),
+		"host[:port] to open the cwa-coordinator connection to; empty uses -coordinator")
 	dumpVectorCfg := flag.Bool("dump-vector-config", false, "print generated Vector config to stdout and exit")
 	flag.Parse()
 
@@ -93,10 +98,24 @@ func run() error {
 		return nil
 	}
 
-	return runAgent(*coordAddr, vmCfg)
+	return runAgent(*coordAddr, withDefaultPort(*coordDialAddr), vmCfg)
 }
 
-func runAgent(coordAddr string, vmCfg vector.VMConfig) error {
+// withDefaultPort returns addr with the default coordinator port when it has none.
+func withDefaultPort(addr string) string {
+	if addr == "" {
+		return ""
+	}
+
+	if _, _, err := net.SplitHostPort(addr); err == nil {
+		return addr
+	}
+
+	// A bare IPv6 literal may come in brackets, which JoinHostPort adds itself.
+	return net.JoinHostPort(strings.Trim(addr, "[]"), defaultCoordinatorPort)
+}
+
+func runAgent(coordAddr, dialAddr string, vmCfg vector.VMConfig) error {
 	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
 	logger.Info("cwa-manager starting", "version", version.Version)
 
@@ -159,22 +178,49 @@ func runAgent(coordAddr string, vmCfg vector.VMConfig) error {
 		return nil
 	}
 
-	return runCoordinatorAgent(ctx, coordAddr, vmCfg, ident, resolver, deps, k8sRT, creds, logger)
+	return runCoordinatorAgent(ctx, coordAddr, dialAddr, vmCfg, ident, resolver, deps, k8sRT, creds, logger)
+}
+
+// newCoordinatorConn opens the gRPC connection to cwa-coordinator. A non-empty
+// dialAddr is where the connection goes, with no proxy, as for uploads; TLS and
+// :authority still use coordAddr.
+func newCoordinatorConn(
+	coordAddr, dialAddr string, tlsCfg *tls.Config, creds credentials.PerRPCCredentials,
+) (*grpc.ClientConn, error) {
+	target := coordAddr
+	opts := []grpc.DialOption{
+		grpc.WithTransportCredentials(credentials.NewTLS(tlsCfg)),
+		grpc.WithPerRPCCredentials(creds),
+	}
+
+	if dialAddr != "" {
+		target = dialAddr
+
+		opts = append(opts, grpc.WithAuthority(coordAddr), grpc.WithNoProxy())
+	}
+
+	conn, err := grpc.NewClient(target, opts...)
+	if err != nil {
+		return nil, fmt.Errorf("connecting to coordinator: %w", err)
+	}
+
+	return conn, nil
 }
 
 // runCoordinatorAgent runs the normal (non-CP) agent: coordinator auth, command loop, heartbeat.
 func runCoordinatorAgent(
-	ctx context.Context, coordAddr string, vmCfg vector.VMConfig,
+	ctx context.Context, coordAddr, dialAddr string, vmCfg vector.VMConfig,
 	ident *identity.Identity, resolver *identity.Resolver,
 	deps command.Deps, k8sRT *k8sRuntime, creds *credential.Refresher, logger *slog.Logger,
 ) error {
-	conn, err := grpc.NewClient(
-		coordAddr,
-		grpc.WithTransportCredentials(credentials.NewTLS(&tls.Config{MinVersion: tls.VersionTLS12})),
-		grpc.WithPerRPCCredentials(bearerToken{token: creds.Token}),
-	)
+	conn, err := newCoordinatorConn(
+		coordAddr, dialAddr, &tls.Config{MinVersion: tls.VersionTLS12}, bearerToken{token: creds.Token})
 	if err != nil {
-		return fmt.Errorf("connecting to coordinator: %w", err)
+		return err
+	}
+
+	if dialAddr != "" {
+		logger.Info("coordinator connection uses a dial address", "dial_addr", dialAddr)
 	}
 
 	defer func() {
@@ -185,7 +231,7 @@ func runCoordinatorAgent(
 
 	runnerExpected := reportRunnerExpected(ctx, ident.InstallType, vmCfg.GPUType, k8sRT, logger)
 	loop := heartbeat.NewLoop(ident, newHealthCollector(ident, runnerExpected, logger), conn, logger)
-	wireCommands(loop, deps, k8sRT, coordAddr, creds, ident, logger)
+	wireCommands(loop, deps, k8sRT, coordAddr, dialAddr, creds, ident, logger)
 
 	// Layer 2: recover commands a hard stop interrupted, before the loop starts.
 	command.RecoverInterrupted(deps.Store, loop, logger)
@@ -202,10 +248,10 @@ func runCoordinatorAgent(
 // cwa-updater client, and the dispatcher.
 func wireCommands(
 	loop *heartbeat.Loop, deps command.Deps, k8sRT *k8sRuntime,
-	coordAddr string, creds *credential.Refresher, ident *identity.Identity, logger *slog.Logger,
+	coordAddr, dialAddr string, creds *credential.Refresher, ident *identity.Identity, logger *slog.Logger,
 ) {
 	uploadURL := "https://" + strings.TrimSuffix(coordAddr, ":443") + "/upload"
-	uploader := bugreport.NewHTTPUploader(uploadURL, creds, ident.VMID, os.Getenv(nodeNameEnv))
+	uploader := bugreport.NewHTTPUploader(uploadURL, dialAddr, creds, ident.VMID, os.Getenv(nodeNameEnv))
 
 	// cwa-updater owns the upgrade; cwa-manager hands its own off and reports back.
 	updater := upgrade.NewUnixClient(getEnvOrDefault(upgrade.SocketEnv, upgrade.DefaultSocketPath))
