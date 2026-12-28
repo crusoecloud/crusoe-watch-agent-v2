@@ -10,7 +10,7 @@
 
 # cwa-manager: VM agent + K8s sidecar. Built from root Dockerfile.
 # Tag format: YYYY.MM.DD-<short-sha>.
-cwa-manager: "2026.12.15-1ef88ff0"
+cwa-manager: "2026.12.28-c97e2e42"
 
 # cwa-updater: upgrade executor. K8s: single-replica Deployment (cwa-updater chart).
 # Tag format: YYYY.MM.DD-<short-sha>.
